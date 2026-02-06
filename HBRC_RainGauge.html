@@ -1,0 +1,2035 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HBRC Rainfall Explorer - Contour Map Edition</title>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Leaflet & Proj4 -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.10.0/proj4.js"></script>
+    <!-- Turf.js for contour/isoband generation -->
+    <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+
+    <style>
+        @keyframes spin {
+            from {
+                transform: rotate(0deg);
+            }
+
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        .animate-spin {
+            animation: spin 1s linear infinite;
+        }
+
+        .proxy-status {
+            position: fixed;
+            top: 10px;
+            right: 10px;
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: bold;
+            z-index: 1000;
+        }
+
+        .proxy-online {
+            background: #10b981;
+            color: white;
+        }
+
+        .proxy-offline {
+            background: #ef4444;
+            color: white;
+        }
+
+        .proxy-checking {
+            background: #f59e0b;
+            color: white;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="proxy-status" class="proxy-status proxy-checking">⏳ Checking proxy...</div>
+    <div id="root"></div>
+
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+
+    <!-- Babel Standalone for JSX -->
+    <script src="https://unpkg.com/@babel/standalone@7.23.5/babel.min.js"></script>
+
+    <!-- Recharts -->
+    <script src="https://unpkg.com/prop-types@15.8.1/prop-types.min.js"></script>
+    <script src="https://unpkg.com/recharts@2.10.3/umd/Recharts.js"></script>
+
+    <script type="text/babel" data-type="module">
+        const { useState, useEffect, useMemo, useRef } = React;
+        const {
+            LineChart, Line, XAxis, YAxis, CartesianGrid,
+            Tooltip, Legend, ResponsiveContainer
+        } = Recharts;
+
+        // ============================================
+        // LOCAL PROXY CONFIGURATION
+        // ============================================
+        const LOCAL_PROXY_URL = 'http://localhost:8765';
+
+        // Check if local proxy is running
+        const checkProxyStatus = async () => {
+            const statusEl = document.getElementById('proxy-status');
+            try {
+                const response = await fetch(`${LOCAL_PROXY_URL}/health`, {
+                    method: 'GET',
+                    mode: 'cors'
+                });
+                if (response.ok) {
+                    statusEl.className = 'proxy-status proxy-online';
+                    statusEl.textContent = '✓ Local Proxy Online';
+                    return true;
+                }
+            } catch (e) {
+                console.warn('Proxy not available:', e);
+            }
+            statusEl.className = 'proxy-status proxy-offline';
+            statusEl.innerHTML = '✗ Proxy Offline - <a href="#" onclick="alert(\'Run: python hbrc_proxy.py\')" style="text-decoration:underline">Start it</a>';
+            return false;
+        };
+
+        // Check proxy on load
+        checkProxyStatus();
+        setInterval(checkProxyStatus, 30000); // Re-check every 30 seconds
+
+        // Simple SVG Icon components
+        const Icon = ({ children, size = 24, className = "" }) => {
+            return React.createElement('svg', {
+                xmlns: "http://www.w3.org/2000/svg",
+                width: size,
+                height: size,
+                viewBox: "0 0 24 24",
+                fill: "none",
+                stroke: "currentColor",
+                strokeWidth: "2",
+                strokeLinecap: "round",
+                strokeLinejoin: "round",
+                className: className,
+                style: { display: 'inline-block', verticalAlign: 'middle' }
+            }, children);
+        };
+
+        const Calendar = (props) => (
+            <Icon {...props}>
+                <rect width="18" height="18" x="3" y="4" rx="2" ry="2" />
+                <line x1="16" x2="16" y1="2" y2="6" />
+                <line x1="8" x2="8" y1="2" y2="6" />
+                <line x1="3" x2="21" y1="10" y2="10" />
+            </Icon>
+        );
+
+        const Download = (props) => (
+            <Icon {...props}>
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" x2="12" y1="15" y2="3" />
+            </Icon>
+        );
+
+        const RefreshCw = (props) => (
+            <Icon {...props}>
+                <polyline points="1 4 1 10 7 10" />
+                <polyline points="23 20 23 14 17 14" />
+                <path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4-4.64 4.36A9 9 0 0 1 3.51 15" />
+            </Icon>
+        );
+
+        const Droplets = (props) => (
+            <Icon {...props}>
+                <path d="M7 16.3c2.2 0 4-1.83 4-4.05 0-1.16-.57-2.26-1.71-3.19S7.29 6.75 7 5.3c-.29 1.45-1.14 2.84-2.29 3.76S3 11.1 3 12.25c0 2.22 1.8 4.05 4 4.05z" />
+                <path d="M12.56 6.6A10.97 10.97 0 0 0 14 3.02c.5 2.5 2 4.9 4 6.5s3 3.5 3 5.5a6.98 6.98 0 0 1-11.91 4.97" />
+            </Icon>
+        );
+
+        const AlertCircle = (props) => (
+            <Icon {...props}>
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" x2="12" y1="8" y2="12" />
+                <line x1="12" x2="12.01" y1="16" y2="16" />
+            </Icon>
+        );
+
+        const Info = (props) => (
+            <Icon {...props}>
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" x2="12" y1="16" y2="12" />
+                <line x1="12" x2="12.01" y1="8" y2="8" />
+            </Icon>
+        );
+
+        const Search = (props) => (
+            <Icon {...props}>
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" x2="16.65" y1="21" y2="16.65" />
+            </Icon>
+        );
+
+        const MapPin = (props) => (
+            <Icon {...props}>
+                <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z" />
+                <circle cx="12" cy="10" r="3" />
+            </Icon>
+        );
+
+        const TrendingUp = (props) => (
+            <Icon {...props}>
+                <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
+                <polyline points="16 7 22 7 22 13" />
+            </Icon>
+        );
+
+        const Filter = (props) => (
+            <Icon {...props}>
+                <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+            </Icon>
+        );
+
+        const ExternalLink = (props) => (
+            <Icon {...props}>
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" x2="21" y1="14" y2="3" />
+            </Icon>
+        );
+
+        const Plus = (props) => (
+            <Icon {...props}>
+                <line x1="12" x2="12" y1="5" y2="19" />
+                <line x1="5" x2="19" y1="12" y2="12" />
+            </Icon>
+        );
+
+        const XIcon = (props) => (
+            <Icon {...props}>
+                <line x1="18" x2="6" y1="6" y2="18" />
+                <line x1="6" x2="18" y1="6" y2="18" />
+            </Icon>
+        );
+
+        const WifiOff = (props) => (
+            <Icon {...props}>
+                <line x1="1" x2="23" y1="1" y2="23" />
+                <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55" />
+                <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39" />
+                <path d="M10.71 5.05A16 16 0 0 1 22.58 9" />
+                <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88" />
+                <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                <line x1="12" x2="12.01" y1="20" y2="20" />
+            </Icon>
+        );
+
+        const Zap = (props) => (
+            <Icon {...props}>
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </Icon>
+        );
+
+        // ============================================
+        // MAPPING & COORDINATES
+        // ============================================
+
+        // Define NZTM projection (EPSG:2193)
+        proj4.defs("EPSG:2193", "+proj=tmerc +lat_0=0 +lon_0=173 +k=0.9996 +x_0=1600000 +y_0=10000000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs");
+
+        // Helper to convert NZTM to Lat/Lon
+        const convertNZTMtoWGS84 = (e, n) => {
+            if (!e || !n) return null;
+            try {
+                const [lon, lat] = proj4("EPSG:2193", "EPSG:4326", [parseFloat(e), parseFloat(n)]);
+                return { lat, lon };
+            } catch (err) {
+                console.error("Projection error", err);
+                return null;
+            }
+        };
+
+        // Complete Site Database with NZTM Coordinates
+        const RAW_SITE_DATA = [
+            { name: 'Parks Peak HBCB', e: 1878790.044, n: 5602974.103 },
+            { name: 'Te Koau', e: 1880182.42, n: 5614692.382 },
+            { name: 'Ngahere HBRC', e: 1894291.537, n: 5645379.717 },
+            { name: 'Te Rangi', e: 1931610.459, n: 5666422.045 },
+            { name: 'LK3 Burns Ngaruroro', e: 1886378.76, n: 5630012.893 },
+            { name: 'Maunganui', e: 1924511.214, n: 5653904.899 },
+            { name: 'Te Pohue No.2 Climate', e: 1917708.714, n: 5646994.372 },
+            { name: 'Upper Waiau at Monarae', e: 1941770.692, n: 5602747.889 },
+            { name: 'Rocky Pad', e: 1942372.749, n: 5700482.235 },
+            { name: 'Fairview', e: 2014789.442, n: 5690957.342 },
+            { name: 'Mt Manuoha', e: 1958586.284, n: 5713224.198 },
+            { name: 'Ngaruroro River at Kuripapango', e: 1887067.332, n: 5635737.418 },
+            { name: 'Waimaha', e: 1980326.726, n: 5718725.647 },
+            { name: 'Nga Tuhoe', e: 1971929.601, n: 5703396.884 },
+            { name: 'Waipoapoa', e: 1932046.159, n: 5579196.187 },
+            { name: 'Kohatanui', e: 1892116.291, n: 5616102.32 },
+            { name: 'Kotemaori', e: 1949129.195, n: 5667034.34 },
+            { name: 'Pukeorapa Climate', e: 2009141.998, n: 5678506.357 },
+            { name: 'Crownthorpe Climate', e: 1906069.406, n: 5615367.265 },
+            { name: 'Pukeorapa Station', e: 2008802.473, n: 5678489.109 },
+            { name: 'Waikaretaheke River at Terapatiki', e: 1963764.555, n: 5690829.699 },
+            { name: 'Makara Stream at Dam No.1', e: 1931285.062, n: 5574683.047 },
+            { name: 'Kaiwaka Tareha Climate', e: 1933925.158, n: 5645902.214 },
+            { name: 'Bushy Knoll', e: 1989247.529, n: 5710422.317 },
+            { name: 'Waihau Climate', e: 1906659.879, n: 5633696.773 },
+            { name: 'Omakere Climate', e: 1924167.089, n: 5562207.687 },
+            { name: 'Te Haroto Climate', e: 1912095.915, n: 5659702.652 },
+            { name: 'Cricklewood Climate', e: 1958232.017, n: 5678554.231 },
+            { name: 'Glenwood HBRC', e: 1873662.305, n: 5589178.734 },
+            { name: 'Kopanga', e: 1931600.439, n: 5596502.954 },
+            { name: 'Otutu Bush', e: 1878876.668, n: 5647672.371 },
+            { name: 'Moorcock', e: 1871377.899, n: 5578181.58 },
+            { name: 'Waiau River at Ardkeen', e: 1971848.073, n: 5680166.064 },
+            { name: 'Taharua Climate', e: 1884179.68, n: 5676798.207 },
+            { name: 'Flemington', e: 1888515.321, n: 5551811.619 },
+            { name: 'Glengarry', e: 1922519.003, n: 5635886.492 },
+            { name: 'Gwavas HQ Climate', e: 1895111.404, n: 5596442.981 },
+            { name: 'Wairoa River at Railway Br. RADAR', e: 1980297.899, n: 5673549.011 },
+            { name: 'Wairoa River at Marumaru', e: 1986263.74, n: 5685684.138 },
+            { name: 'Ruakituri River at Tauwharetoi Climate', e: 1989074.24, n: 5695476.422 },
+            { name: 'Makaroro River at Burnt Bridge', e: 1882806.586, n: 5587133.038 },
+            { name: 'Kopuawhara Stream at Railway Bridge', e: 2020705.696, n: 5670386.244 },
+            { name: 'Ngaruroro River at Ohiti', e: 1917102.081, n: 5608553.537 },
+            { name: 'Waimarama Climate', e: 1938902.157, n: 5581418.203 },
+            { name: 'Maraekakaho Stream D/S Tait Rd', e: 1907058.815, n: 5605153.359 },
+            { name: 'Maraetotara River at Waimarama Road', e: 1938788.74, n: 5594435.635 },
+            { name: 'Bridge Pa Climate', e: 1922945.381, n: 5604761.091 },
+            { name: 'Waipukurau Climate', e: 1901722.465, n: 5566722.945 },
+            { name: 'Keirunga', e: 1914716.528, n: 5592888.594 },
+            { name: 'Awanui Stream at Flume', e: 1925735.28, n: 5599654.332 },
+            { name: 'Ben Nevis', e: 1912431.501, n: 5548710.725 },
+            { name: 'LK4 Ngaroto Tutaekuri', e: 1912013.34, n: 5627574.031 },
+            { name: 'Te Aute Drumpeel Rd Climate', e: 1913093.262, n: 5578202.356 },
+            { name: 'Kaiapo Road', e: 1927043.549, n: 5606605.02 },
+            { name: 'Tukituki River at Tapairu Rd', e: 1908326.901, n: 5569525.888 },
+            { name: 'Onga Onga Climate', e: 1896838.813, n: 5574520.691 },
+            { name: 'Taurekaitai Stream at Wallingford', e: 1905644.759, n: 5543120.692 },
+            { name: 'Tukituki River at Shagrock', e: 1916339.87, n: 5571342.365 },
+            { name: 'Tukipo River at State Highway 50', e: 1884776.525, n: 5570702.917 },
+            { name: 'Greenhill Ridge', e: 1917631.682, n: 5601498.641 },
+            { name: 'Porangahau River at Saleyards', e: 1903525.214, n: 5534601.044 },
+            { name: 'Porangahau Climate', e: 1906260.166, n: 5545131.077 },
+            { name: 'Tutaekuri Waimate Stm at Chesterhope', e: 1931722.964, n: 5609826.506 },
+            { name: 'Haumoana Pump Station RF', e: 1938731.016, n: 5609081.977 },
+            { name: 'Farndon Rd Pump Station RF', e: 1935011.855, n: 5610740.442 },
+            { name: 'Mangaorapa', e: 1893125.52, n: 5527591.108 },
+            { name: 'Haumoana', e: 1938731.016, n: 5609081.977 }, // Duplicate alias
+            // Sites with direct WGS84 coordinates (lat/lon provided)
+            { name: 'Moteo', e: 0, n: 0, wgsLat: -39.5306, wgsLon: 176.7408 },
+            { name: 'Napier CBD', e: 0, n: 0, wgsLat: -39.4933, wgsLon: 176.9169 },
+            // Includes older sites just in case
+            { name: 'Aniwaniwa Park HQ', e: 0, n: 0 },
+            { name: 'Fishers', e: 0, n: 0 },
+            { name: 'Newstead', e: 0, n: 0 },
+            { name: 'Te Kaihi', e: 0, n: 0 },
+        ];
+
+        // Process sites with coordinates
+        const ALL_SITES = RAW_SITE_DATA.map(site => {
+            // Check if WGS84 coordinates are directly provided
+            if (site.wgsLat && site.wgsLon) {
+                return {
+                    ...site,
+                    lat: site.wgsLat,
+                    lon: site.wgsLon,
+                    hasCoords: true
+                };
+            }
+            // Otherwise convert from NZTM
+            const coords = convertNZTMtoWGS84(site.e, site.n);
+            return {
+                ...site,
+                lat: coords ? coords.lat : null,
+                lon: coords ? coords.lon : null,
+                hasCoords: !!coords
+            };
+        }).sort((a, b) => a.name.localeCompare(b.name));
+
+        const INITIAL_SITES = ALL_SITES.map(s => s.name);
+
+        const COLORS = [
+            '#2563eb', '#dc2626', '#059669', '#d97706', '#7c3aed',
+            '#db2777', '#0891b2', '#ea580c', '#4d7c0f', '#4f46e5'
+        ];
+
+        // ============================================
+        // CONTOUR MAP CONFIGURATION
+        // ============================================
+        // Finer intervals create more contour lines, especially in common rainfall ranges
+        const CONTOUR_BREAKS = [0, 2, 5, 8, 10, 12, 15, 18, 20, 22, 25, 30, 40, 50, 75, 100, 150, 200];
+        const CONTOUR_COLORS = {
+            '0-2': { fill: '#f0f9e8', label: '0-2 mm' },
+            '2-5': { fill: '#ccebc5', label: '2-5 mm' },
+            '5-10': { fill: '#a8ddb5', label: '5-10 mm' },
+            '10-20': { fill: '#7bccc4', label: '10-20 mm' },
+            '20-50': { fill: '#4eb3d3', label: '20-50 mm' },
+            '50-100': { fill: '#2b8cbe', label: '50-100 mm' },
+            '100-200': { fill: '#0868ac', label: '100-200 mm' },
+        };
+
+        // Get color for a contour band based on its min-max range
+        const getContourColor = (minVal, maxVal) => {
+            const key = `${minVal}-${maxVal}`;
+            return CONTOUR_COLORS[key]?.fill || '#7bccc4';
+        };
+
+        // ============================================
+        // ARI (AVERAGE RECURRENCE INTERVAL) ANALYSIS
+        // ============================================
+
+        // ARI/Depth lookup tables for multiple sites
+        const ARI_TABLES = {
+            'Kaiapo Road': {
+                durations: ['10m', '20m', '30m', '1h', '2h', '6h', '12h', '24h', '48h', '72h', '96h', '120h'],
+                durationMinutes: [10, 20, 30, 60, 120, 360, 720, 1440, 2880, 4320, 5760, 7200],
+                data: [
+                    { ari: 1.58, aep: 0.633, depths: [6.42, 8.50, 10.1, 13.9, 19.2, 31.8, 42.8, 55.8, 69.9, 77.9, 83.1, 86.8] },
+                    { ari: 2, aep: 0.500, depths: [7.22, 9.53, 11.4, 15.5, 21.4, 35.2, 47.2, 61.4, 76.7, 85.3, 90.9, 94.8] },
+                    { ari: 5, aep: 0.200, depths: [10.2, 13.3, 15.8, 21.3, 29.1, 47.3, 62.7, 80.7, 99.8, 110, 117, 122] },
+                    { ari: 10, aep: 0.100, depths: [12.6, 16.3, 19.3, 25.9, 35.2, 56.5, 74.4, 95.2, 117, 129, 136, 141] },
+                    { ari: 20, aep: 0.050, depths: [15.2, 19.7, 23.1, 30.9, 41.6, 66.2, 86.7, 110, 135, 148, 156, 161] },
+                    { ari: 30, aep: 0.033, depths: [16.9, 21.7, 25.5, 34.0, 45.6, 72.1, 94.1, 119, 145, 159, 167, 173] },
+                    { ari: 40, aep: 0.025, depths: [18.2, 23.3, 27.3, 36.2, 48.5, 76.4, 99.5, 126, 153, 167, 176, 182] },
+                    { ari: 50, aep: 0.020, depths: [19.2, 24.5, 28.7, 38.0, 50.9, 79.8, 104, 131, 158, 173, 182, 188] },
+                    { ari: 60, aep: 0.017, depths: [20.0, 25.6, 29.9, 39.5, 52.8, 82.7, 107, 135, 163, 178, 187, 193] },
+                    { ari: 80, aep: 0.013, depths: [21.4, 27.2, 31.8, 42.0, 55.9, 87.2, 113, 142, 171, 186, 196, 202] },
+                    { ari: 100, aep: 0.010, depths: [22.5, 28.6, 33.3, 43.9, 58.4, 90.7, 117, 147, 177, 193, 202, 208] },
+                    { ari: 250, aep: 0.004, depths: [27.2, 34.4, 39.9, 52.2, 68.8, 106, 135, 168, 201, 218, 228, 234] }
+                ]
+            },
+            'Kopanga': {
+                durations: ['10m', '20m', '30m', '1h', '2h', '6h', '12h', '24h', '48h', '72h', '96h', '120h'],
+                durationMinutes: [10, 20, 30, 60, 120, 360, 720, 1440, 2880, 4320, 5760, 7200],
+                data: [
+                    { ari: 1.58, aep: 0.633, depths: [5.75, 8.25, 10.2, 14.9, 21.6, 37.9, 52.7, 71.2, 92.8, 106, 116, 123] },
+                    { ari: 2, aep: 0.500, depths: [6.47, 9.26, 11.5, 16.6, 24.0, 42.0, 58.2, 78.3, 102, 116, 126, 134] },
+                    { ari: 5, aep: 0.200, depths: [9.14, 12.9, 15.9, 22.8, 32.6, 56.2, 77.1, 103, 132, 150, 162, 172] },
+                    { ari: 10, aep: 0.100, depths: [11.3, 15.9, 19.5, 27.7, 39.4, 67.0, 91.3, 121, 154, 174, 188, 199] },
+                    { ari: 20, aep: 0.050, depths: [13.7, 19.1, 23.3, 33.0, 46.5, 78.4, 106, 140, 177, 199, 215, 226] },
+                    { ari: 30, aep: 0.033, depths: [15.2, 21.1, 25.7, 36.2, 50.9, 85.3, 115, 151, 190, 214, 230, 242] },
+                    { ari: 40, aep: 0.025, depths: [16.3, 22.6, 27.5, 38.6, 54.1, 90.3, 121, 159, 200, 224, 241, 253] },
+                    { ari: 50, aep: 0.020, depths: [17.2, 23.8, 28.9, 40.5, 56.7, 94.2, 126, 165, 207, 232, 249, 262] },
+                    { ari: 60, aep: 0.017, depths: [17.9, 24.8, 30.1, 42.1, 58.8, 97.5, 131, 170, 213, 239, 256, 269] },
+                    { ari: 80, aep: 0.013, depths: [19.1, 26.4, 32.0, 44.6, 62.2, 103, 137, 178, 223, 249, 267, 280] },
+                    { ari: 100, aep: 0.010, depths: [20.1, 27.7, 33.5, 46.7, 64.8, 107, 142, 184, 230, 257, 275, 289] },
+                    { ari: 250, aep: 0.004, depths: [24.3, 33.1, 39.9, 55.2, 76.0, 123, 163, 210, 260, 289, 308, 322] }
+                ]
+            },
+            'Tutaekuri Waimate Stm at Chesterhope': {
+                durations: ['10m', '20m', '30m', '1h', '2h', '6h', '12h', '24h', '48h', '72h', '96h', '120h'],
+                durationMinutes: [10, 20, 30, 60, 120, 360, 720, 1440, 2880, 4320, 5760, 7200],
+                data: [
+                    { ari: 1.58, aep: 0.633, depths: [5.15, 7.65, 9.55, 13.7, 19.3, 31.8, 42.3, 55.1, 70.3, 80.2, 87.7, 93.8] },
+                    { ari: 2, aep: 0.500, depths: [5.80, 8.59, 10.7, 15.3, 21.5, 35.2, 46.7, 60.6, 77.1, 87.8, 95.9, 102] },
+                    { ari: 5, aep: 0.200, depths: [8.22, 12.1, 14.9, 21.2, 29.4, 47.3, 62.1, 79.9, 101, 114, 124, 132] },
+                    { ari: 10, aep: 0.100, depths: [10.2, 14.8, 18.3, 25.8, 35.6, 56.6, 73.9, 94.4, 118, 133, 144, 153] },
+                    { ari: 20, aep: 0.050, depths: [12.4, 17.9, 22.0, 30.8, 42.2, 66.5, 86.2, 109, 136, 153, 165, 175] },
+                    { ari: 30, aep: 0.033, depths: [13.8, 19.8, 24.3, 33.9, 46.3, 72.6, 93.7, 119, 147, 164, 178, 188] },
+                    { ari: 40, aep: 0.025, depths: [14.8, 21.3, 26.1, 36.3, 49.3, 77.0, 99.2, 125, 154, 173, 186, 197] },
+                    { ari: 50, aep: 0.020, depths: [15.6, 22.4, 27.5, 38.1, 51.8, 80.5, 103, 130, 160, 179, 193, 204] },
+                    { ari: 60, aep: 0.017, depths: [16.3, 23.4, 28.6, 39.6, 53.8, 83.4, 107, 134, 165, 185, 199, 210] },
+                    { ari: 80, aep: 0.013, depths: [17.5, 25.0, 30.5, 42.1, 57.0, 88.0, 113, 141, 173, 193, 208, 220] },
+                    { ari: 100, aep: 0.010, depths: [18.4, 26.2, 32.0, 44.1, 59.5, 91.7, 117, 146, 179, 200, 215, 227] },
+                    { ari: 250, aep: 0.004, depths: [22.4, 31.7, 38.4, 52.6, 70.4, 107, 136, 168, 204, 226, 243, 255] }
+                ]
+            }
+        };
+
+        // Calculate rolling maximum rainfall for a given duration (returns just max)
+        const calculateRollingMaxRainfall = (highResData, siteName, durationMinutes) => {
+            const siteData = highResData
+                .filter(pt => pt[siteName] !== undefined && pt[siteName] !== null)
+                .sort((a, b) => a.sortTime - b.sortTime);
+
+            if (siteData.length === 0) return 0;
+
+            let maxSum = 0;
+            const durationMs = durationMinutes * 60 * 1000;
+
+            for (let i = 0; i < siteData.length; i++) {
+                const windowStart = siteData[i].sortTime;
+                const windowEnd = windowStart + durationMs;
+
+                let windowSum = 0;
+                for (let j = i; j < siteData.length && siteData[j].sortTime <= windowEnd; j++) {
+                    windowSum += siteData[j][siteName] || 0;
+                }
+
+                maxSum = Math.max(maxSum, windowSum);
+            }
+
+            return maxSum;
+        };
+
+        // Find ALL events that exceed the minimum ARI threshold for a duration
+        const findAllQualifyingEvents = (highResData, siteName, durationMinutes, minThreshold) => {
+            const siteData = highResData
+                .filter(pt => pt[siteName] !== undefined && pt[siteName] !== null)
+                .sort((a, b) => a.sortTime - b.sortTime);
+
+            if (siteData.length === 0) return [];
+
+            const events = [];
+            const durationMs = durationMinutes * 60 * 1000;
+
+            for (let i = 0; i < siteData.length; i++) {
+                const windowStart = siteData[i].sortTime;
+                const windowEnd = windowStart + durationMs;
+
+                let windowSum = 0;
+                let actualEnd = windowStart;
+                for (let j = i; j < siteData.length && siteData[j].sortTime <= windowEnd; j++) {
+                    windowSum += siteData[j][siteName] || 0;
+                    actualEnd = siteData[j].sortTime;
+                }
+
+                // Only include if above minimum threshold
+                if (windowSum >= minThreshold) {
+                    events.push({
+                        startTime: windowStart,
+                        endTime: actualEnd,
+                        rainfall: windowSum
+                    });
+                }
+            }
+
+            // Merge overlapping events and keep the highest rainfall
+            const mergedEvents = [];
+            let current = null;
+
+            for (const event of events) {
+                if (!current) {
+                    current = { ...event };
+                } else if (event.startTime <= current.endTime + 3600000) {
+                    // Events overlap or are within 1 hour - merge, keep max rainfall
+                    current.endTime = Math.max(current.endTime, event.endTime);
+                    current.rainfall = Math.max(current.rainfall, event.rainfall);
+                    current.startTime = event.rainfall > current.rainfall ? event.startTime : current.startTime;
+                } else {
+                    mergedEvents.push(current);
+                    current = { ...event };
+                }
+            }
+            if (current) mergedEvents.push(current);
+
+            return mergedEvents;
+        };
+
+        // Format timestamp for display
+        const formatEventTime = (timestamp) => {
+            const d = new Date(timestamp);
+            return d.toLocaleString('en-NZ', {
+                day: '2-digit', month: 'short', year: 'numeric',
+                hour: '2-digit', minute: '2-digit', hour12: false
+            });
+        };
+
+        // Look up ARI for an observed depth at a specific duration
+        const lookupARI = (observedDepth, durationIndex, ariTable) => {
+            if (!ariTable || observedDepth <= 0) return { ari: null, aep: null, label: '-' };
+
+            const tableData = ariTable.data;
+
+            // Check if below minimum threshold
+            if (observedDepth < tableData[0].depths[durationIndex]) {
+                return { ari: null, aep: null, label: `< ${tableData[0].ari} yr` };
+            }
+
+            // Check if above maximum threshold
+            if (observedDepth >= tableData[tableData.length - 1].depths[durationIndex]) {
+                return { ari: tableData[tableData.length - 1].ari, aep: tableData[tableData.length - 1].aep, label: `≥ ${tableData[tableData.length - 1].ari} yr` };
+            }
+
+            // Find the bracket and interpolate
+            for (let i = 0; i < tableData.length - 1; i++) {
+                const lowerDepth = tableData[i].depths[durationIndex];
+                const upperDepth = tableData[i + 1].depths[durationIndex];
+
+                if (observedDepth >= lowerDepth && observedDepth < upperDepth) {
+                    // Linear interpolation between ARI values
+                    const fraction = (observedDepth - lowerDepth) / (upperDepth - lowerDepth);
+                    const interpolatedARI = tableData[i].ari + fraction * (tableData[i + 1].ari - tableData[i].ari);
+                    const interpolatedAEP = tableData[i].aep - fraction * (tableData[i].aep - tableData[i + 1].aep);
+
+                    return {
+                        ari: interpolatedARI,
+                        aep: interpolatedAEP,
+                        label: `~${interpolatedARI.toFixed(1)} yr`
+                    };
+                }
+            }
+
+            return { ari: null, aep: null, label: '-' };
+        };
+
+        // Get severity color based on ARI
+        const getARISeverityColor = (ari) => {
+            if (ari === null) return '#e2e8f0'; // gray - below threshold
+            if (ari < 2) return '#dcfce7'; // light green - common
+            if (ari < 5) return '#fef9c3'; // yellow - notable
+            if (ari < 10) return '#fed7aa'; // orange - significant
+            if (ari < 20) return '#fecaca'; // light red - rare
+            return '#fca5a5'; // red - very rare
+        };
+
+        // Generate contour isobands from rainfall data points
+        const generateContours = (rainfallData, allSites) => {
+            if (!rainfallData || Object.keys(rainfallData).length < 3) {
+                console.log('Not enough data points for contour generation (need at least 3)');
+                return null;
+            }
+
+            try {
+                // Create GeoJSON point features from rainfall data
+                const features = [];
+                Object.entries(rainfallData).forEach(([siteName, rainfall]) => {
+                    const siteInfo = allSites.find(s => s.name === siteName);
+                    if (siteInfo && siteInfo.hasCoords && rainfall !== undefined) {
+                        features.push(turf.point([siteInfo.lon, siteInfo.lat], { rainfall: rainfall }));
+                    }
+                });
+
+                if (features.length < 3) {
+                    console.log('Not enough valid coordinate points for contour generation');
+                    return null;
+                }
+
+                const pointCollection = turf.featureCollection(features);
+
+                // Calculate dynamic contour breaks based on actual data range
+                const rainfallValues = features.map(f => f.properties.rainfall);
+                const minVal = Math.floor(Math.min(...rainfallValues));
+                const maxVal = Math.ceil(Math.max(...rainfallValues));
+                const range = maxVal - minVal;
+
+                // Create 20-25 evenly-spaced breaks for more detail
+                const numBreaks = Math.min(25, Math.max(20, Math.ceil(range * 2)));
+                const step = range / numBreaks;
+                const dynamicBreaks = [];
+                for (let i = 0; i <= numBreaks; i++) {
+                    dynamicBreaks.push(Math.round((minVal + (i * step)) * 10) / 10);
+                }
+
+                console.log(`🗺️ Data range: ${minVal}-${maxVal}mm, using ${dynamicBreaks.length} breaks:`, dynamicBreaks);
+
+                // Step 1: Create bounding box that includes ALL sites with coordinates (not just data points)
+                // This ensures contours extend to cover all visible stations
+                const allSiteCoords = allSites.filter(s => s.hasCoords).map(s => [s.lon, s.lat]);
+                const allSitePoints = turf.featureCollection(allSiteCoords.map(c => turf.point(c)));
+                const fullBbox = turf.bbox(allSitePoints);
+
+                // Use the larger of data bbox or all-sites bbox, plus buffer
+                const dataBbox = turf.bbox(pointCollection);
+                const combinedBbox = [
+                    Math.min(fullBbox[0], dataBbox[0]),
+                    Math.min(fullBbox[1], dataBbox[1]),
+                    Math.max(fullBbox[2], dataBbox[2]),
+                    Math.max(fullBbox[3], dataBbox[3])
+                ];
+
+                // Large buffer so contours extend well beyond visible map area for seamless panning
+                const BUFFER = 1.0; // ~110km buffer
+                const paddedBbox = [
+                    combinedBbox[0] - BUFFER,
+                    combinedBbox[1] - BUFFER,
+                    combinedBbox[2] + BUFFER,
+                    combinedBbox[3] + BUFFER
+                ];
+
+                // Step 2: Interpolate scattered points to a grid using IDW
+                const cellSize = 1; // 1km resolution for more detail
+                const options = {
+                    gridType: 'point',
+                    property: 'rainfall',
+                    units: 'kilometers',
+                    bbox: paddedBbox
+                };
+
+                const interpolatedGrid = turf.interpolate(pointCollection, cellSize, options);
+                console.log(`📊 Interpolated to ${interpolatedGrid.features.length} grid points`);
+
+                // Step 3: Generate ISOBANDS (filled polygons) using DYNAMIC breaks
+                const isobands = turf.isobands(interpolatedGrid, dynamicBreaks, { zProperty: 'rainfall' });
+                console.log(`✅ Generated ${isobands.features.length} contour polygons`);
+
+                return isobands;
+            } catch (err) {
+                console.error('Contour generation error:', err);
+                return null;
+            }
+        };
+
+        const MapComponent = ({ selectedSites, allSites, colorMap, rainfallData, showContours }) => {
+            const mapRef = useRef(null);
+            const mapInstanceRef = useRef(null);
+            const markersRef = useRef({});
+            const labelsRef = useRef({});
+            const contourLayerRef = useRef(null);
+            const debugLayerRef = useRef(null); // Independent debug layer
+
+            useEffect(() => {
+                if (!mapRef.current) return;
+                if (mapInstanceRef.current) return;
+
+                // Init map centered on Hawke's Bay with finer zoom control
+                const map = L.map(mapRef.current, {
+                    zoomDelta: 0.25,  // Smaller zoom steps when clicking +/- buttons
+                    zoomSnap: 0.25,   // Allow fractional zoom levels
+                    wheelPxPerZoomLevel: 120  // Smoother scroll wheel zoom
+                }).setView([-39.5, 176.8], 9);
+
+                L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+                    subdomains: 'abcd',
+                    maxZoom: 20
+                }).addTo(map);
+
+                mapInstanceRef.current = map;
+            }, []);
+
+            // Contour layer effect
+            useEffect(() => {
+                const map = mapInstanceRef.current;
+                console.log('🔄 Contour effect triggered:', {
+                    hasMap: !!map,
+                    showContours,
+                    rainfallDataKeys: rainfallData ? Object.keys(rainfallData).length : 0,
+                    rainfallData: rainfallData
+                });
+
+                if (!map) {
+                    console.log('❌ No map instance yet');
+                    return;
+                }
+
+                // Remove existing contour layer
+                if (contourLayerRef.current) {
+                    try {
+                        map.removeLayer(contourLayerRef.current);
+                    } catch (e) {
+                        console.warn('Error removing contour layer:', e);
+                    }
+                    contourLayerRef.current = null;
+                }
+
+                // Remove existing debug layer
+                if (debugLayerRef.current) {
+                    map.removeLayer(debugLayerRef.current);
+                    debugLayerRef.current = null;
+                }
+
+                // Generate and display contours if enabled and data available
+                const dataCount = rainfallData ? Object.keys(rainfallData).length : 0;
+                console.log(`🔍 Contour check: showContours=${showContours}, dataCount=${dataCount}`);
+
+                if (showContours && rainfallData && dataCount >= 3) {
+                    try {
+                        console.log('🗺️ Starting contour generation...');
+
+                        // INDEPENDENT DEBUG: Draw a yellow box around the sites
+                        if (allSites.length > 0) {
+                            const lats = [], lons = [];
+                            Object.keys(rainfallData).forEach(name => {
+                                const s = allSites.find(site => site.name === name);
+                                if (s && s.hasCoords) { lats.push(s.lat); lons.push(s.lon); }
+                            });
+
+                            if (lats.length > 0) {
+                                const minLat = Math.min(...lats) - 0.5;
+                                const maxLat = Math.max(...lats) + 0.5;
+                                const minLon = Math.min(...lons) - 0.5;
+                                const maxLon = Math.max(...lons) + 0.5;
+
+                                const bounds = [[minLat, minLon], [maxLat, maxLon]];
+                                // Debug box - remove in production
+                                const debugLayer = L.rectangle(bounds, { color: 'yellow', weight: 2, fill: false, dashArray: '5, 5' }).addTo(map);
+                                debugLayerRef.current = debugLayer;
+                            }
+                        }
+
+                        const contours = generateContours(rainfallData, allSites);
+
+                        if (contours && contours.features && contours.features.length > 0) {
+                            console.log(`🗺️ Rendering ${contours.features.length} contour lines`);
+
+                            const contourLayer = L.geoJSON(contours, {
+                                style: (feature) => {
+                                    // Isobands stores range as string like "20-21" in rainfall property
+                                    const rangeStr = feature.properties?.rainfall || '0-0';
+                                    // Parse the range to get the midpoint value
+                                    const parts = rangeStr.split('-');
+                                    const lowVal = parseFloat(parts[0]) || 0;
+                                    const highVal = parseFloat(parts[1]) || lowVal;
+                                    const level = (lowVal + highVal) / 2;
+
+                                    // Calculate min/max from actual data for color scaling
+                                    const values = Object.values(rainfallData).filter(v => typeof v === 'number');
+                                    const minVal = Math.min(...values);
+                                    const maxVal = Math.max(...values);
+                                    const range = maxVal - minVal || 1;
+
+                                    // Color gradient - warm (low) to deep blue (high)
+                                    const gradientColors = ['#ffffcc', '#ffeda0', '#fed976', '#feb24c', '#fd8d3c', '#41b6c4', '#1d91c0', '#225ea8', '#0c2c84'];
+
+                                    // Position in range (0-1)
+                                    const position = Math.max(0, Math.min(1, (level - minVal) / range));
+                                    const colorIndex = Math.floor(position * (gradientColors.length - 1));
+                                    const color = gradientColors[colorIndex];
+
+                                    return {
+                                        color: '#333',           // Border color
+                                        weight: 1,               // Thin border
+                                        fillColor: color,        // Fill color
+                                        fillOpacity: 0.6,        // Semi-transparent fill
+                                        opacity: 0.5             // Border opacity
+                                    };
+                                },
+                                onEachFeature: (feature, layer) => {
+                                    const rangeStr = feature.properties?.rainfall || '0-0';
+                                    layer.bindPopup(`<b>Rainfall Contour</b><br>${rangeStr} mm`);
+                                }
+                            }).addTo(map);
+
+                            contourLayerRef.current = contourLayer;
+                            console.log('✅ Contour polygons added to map');
+                        } else {
+                            console.log('⚠️ No contour polygons generated');
+                        }
+                    } catch (err) {
+                        console.error('❌ Error generating/displaying contours:', err);
+                        // Don't crash the page, just skip contours
+                    }
+                }
+            }, [showContours, rainfallData, allSites]);
+
+            // Handle map resize when container height changes (showContours toggle)
+            useEffect(() => {
+                const map = mapInstanceRef.current;
+                if (!map) return;
+
+                // Wait for CSS transition to complete (300ms), then tell Leaflet to recalculate size
+                const timer = setTimeout(() => {
+                    map.invalidateSize();
+                    console.log('🔄 Map size invalidated after container resize');
+
+                    // If contours are enabled, zoom to fit all selected sites with coordinates
+                    if (showContours && allSites.length > 0) {
+                        const sitesWithCoords = allSites.filter(s =>
+                            s.hasCoords && selectedSites.includes(s.name)
+                        );
+
+                        if (sitesWithCoords.length >= 2) {
+                            const bounds = sitesWithCoords.map(s => [s.lat, s.lon]);
+                            map.fitBounds(bounds, { padding: [50, 50] });
+                            console.log('🗺️ Zoomed to fit', sitesWithCoords.length, 'sites');
+                        }
+                    }
+                }, 350);
+
+                return () => clearTimeout(timer);
+            }, [showContours, allSites, selectedSites]);
+
+            useEffect(() => {
+                const map = mapInstanceRef.current;
+                if (!map) return;
+
+                // Clear existing markers and labels
+                Object.values(markersRef.current).forEach(m => map.removeLayer(m));
+                Object.values(labelsRef.current).forEach(l => map.removeLayer(l));
+                markersRef.current = {};
+                labelsRef.current = {};
+
+                const bounds = L.latLngBounds();
+                let hasMarkers = false;
+
+                // Find max rainfall for scaling (if data available)
+                const hasRainfallData = rainfallData && Object.keys(rainfallData).length > 0;
+                const maxRainfall = hasRainfallData ? Math.max(...Object.values(rainfallData), 1) : 1;
+
+                // Custom icon helper - creates colored SVG markers with dynamic size
+                const createCustomIcon = (color, size = 28) => L.divIcon({
+                    className: 'custom-marker',
+                    html: `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${color}" stroke="white" stroke-width="2"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3" fill="white"/></svg>`,
+                    iconSize: [size, size],
+                    iconAnchor: [size / 2, size],
+                    popupAnchor: [0, -size]
+                });
+
+                // Create label icon for site name and rainfall
+                const createLabelIcon = (siteName, rainfall, hasData) => {
+                    // Shorten long site names
+                    const shortName = siteName.length > 20 ? siteName.substring(0, 18) + '...' : siteName;
+                    const rainfallText = hasData ? `${rainfall.toFixed(1)}mm` : '';
+
+                    return L.divIcon({
+                        className: 'site-label',
+                        html: `<div style="
+                            display: inline-block;
+                            background: rgba(255,255,255,0.95);
+                            padding: 3px 8px;
+                            border-radius: 4px;
+                            font-size: 10px;
+                            font-weight: 600;
+                            white-space: nowrap;
+                            box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+                            border: 1px solid #e2e8f0;
+                            text-align: center;
+                            line-height: 1.4;
+                            transform: translateX(-50%);
+                        ">
+                            <div style="color: #334155;">${shortName}</div>
+                            ${hasData ? `<div style="color: #2563eb; font-weight: 700;">${rainfallText}</div>` : ''}
+                        </div>`,
+                        iconSize: [0, 0],
+                        iconAnchor: [0, -8]
+                    });
+                };
+
+                // Collect site data for collision detection
+                const siteDataList = [];
+
+                // Add markers for selected sites with matching colors
+                selectedSites.forEach((siteName) => {
+                    const siteInfo = allSites.find(s => s.name === siteName);
+                    if (siteInfo && siteInfo.hasCoords) {
+                        const color = (colorMap && colorMap[siteName]) || '#3b82f6';
+
+                        // Calculate marker size based on 48hr rainfall (12-30px range - smaller markers)
+                        let markerSize = 16; // Default size (smaller)
+                        let rainfallAmount = 0;
+                        if (hasRainfallData && rainfallData[siteName] !== undefined) {
+                            rainfallAmount = rainfallData[siteName];
+                            // Scale from 12px (min) to 30px (max) based on relative rainfall
+                            const normalizedRainfall = rainfallAmount / maxRainfall;
+                            markerSize = Math.round(12 + (normalizedRainfall * 18));
+                        }
+
+                        const popupContent = hasRainfallData
+                            ? `<b>${siteInfo.name}</b><br/>48hr: ${rainfallAmount.toFixed(1)} mm`
+                            : `<b>${siteInfo.name}</b>`;
+
+                        // Add the marker
+                        const marker = L.marker([siteInfo.lat, siteInfo.lon], { icon: createCustomIcon(color, markerSize) })
+                            .bindPopup(popupContent)
+                            .addTo(map);
+                        markersRef.current[siteName] = marker;
+
+                        // Store site data for label collision detection
+                        siteDataList.push({
+                            siteName,
+                            lat: siteInfo.lat,
+                            lon: siteInfo.lon,
+                            rainfallAmount,
+                            hasRainfallData
+                        });
+
+                        bounds.extend([siteInfo.lat, siteInfo.lon]);
+                        hasMarkers = true;
+                    }
+                });
+
+                // Function to update labels with collision detection
+                const updateLabels = () => {
+                    // Clear existing labels
+                    Object.values(labelsRef.current).forEach(l => map.removeLayer(l));
+                    labelsRef.current = {};
+
+                    // Convert lat/lon to screen positions and check for collisions
+                    const labelPositions = siteDataList.map(site => {
+                        const point = map.latLngToContainerPoint([site.lat, site.lon]);
+                        // Estimate label size (width depends on name length, height ~35px with rainfall)
+                        const shortName = site.siteName.length > 20 ? site.siteName.substring(0, 18) + '...' : site.siteName;
+                        const estimatedWidth = Math.max(80, shortName.length * 6 + 20);
+                        const estimatedHeight = site.hasRainfallData ? 38 : 22;
+                        return {
+                            ...site,
+                            x: point.x,
+                            y: point.y,
+                            width: estimatedWidth,
+                            height: estimatedHeight,
+                            show: true
+                        };
+                    });
+
+                    // Sort by rainfall amount (descending) - prioritize showing labels for higher rainfall
+                    labelPositions.sort((a, b) => (b.rainfallAmount || 0) - (a.rainfallAmount || 0));
+
+                    // Check for collisions
+                    const checkCollision = (pos1, pos2) => {
+                        // Label is centered below the marker
+                        const rect1 = {
+                            left: pos1.x - pos1.width / 2,
+                            right: pos1.x + pos1.width / 2,
+                            top: pos1.y + 10, // Label is below marker
+                            bottom: pos1.y + 10 + pos1.height
+                        };
+                        const rect2 = {
+                            left: pos2.x - pos2.width / 2,
+                            right: pos2.x + pos2.width / 2,
+                            top: pos2.y + 10,
+                            bottom: pos2.y + 10 + pos2.height
+                        };
+
+                        return !(rect1.right < rect2.left ||
+                            rect1.left > rect2.right ||
+                            rect1.bottom < rect2.top ||
+                            rect1.top > rect2.bottom);
+                    };
+
+                    // Mark overlapping labels (keep the one with higher rainfall)
+                    for (let i = 0; i < labelPositions.length; i++) {
+                        if (!labelPositions[i].show) continue;
+                        for (let j = i + 1; j < labelPositions.length; j++) {
+                            if (!labelPositions[j].show) continue;
+                            if (checkCollision(labelPositions[i], labelPositions[j])) {
+                                // Hide the one with lower rainfall (already sorted, so j has lower or equal)
+                                labelPositions[j].show = false;
+                            }
+                        }
+                    }
+
+                    // Add visible labels
+                    labelPositions.forEach(site => {
+                        if (site.show) {
+                            const label = L.marker([site.lat, site.lon], {
+                                icon: createLabelIcon(site.siteName, site.rainfallAmount, site.hasRainfallData),
+                                interactive: false,
+                                zIndexOffset: -1000
+                            }).addTo(map);
+                            labelsRef.current[site.siteName] = label;
+                        }
+                    });
+                };
+
+                // Update labels initially and on zoom/move
+                if (hasMarkers) {
+                    map.fitBounds(bounds, { padding: [50, 50], maxZoom: 12 });
+                    // Wait for map to settle before updating labels
+                    setTimeout(updateLabels, 100);
+                }
+
+                // Update labels on zoom and move
+                map.on('zoomend moveend', updateLabels);
+
+                // Cleanup listener on next effect run
+                return () => {
+                    map.off('zoomend moveend', updateLabels);
+                };
+            }, [selectedSites, allSites, colorMap, rainfallData]);
+
+            return React.createElement('div', { ref: mapRef, style: { height: '100%', width: '100%', borderRadius: '1rem', minHeight: '300px', zIndex: 0 } });
+        };
+
+        const App = () => {
+            const [sites, setSites] = useState(INITIAL_SITES);
+            const [searchTerm, setSearchTerm] = useState('');
+
+            const [selectedSites, setSelectedSites] = useState([
+                'Awanui Stream at Flume',
+                'Tutaekuri Waimate Stm at Chesterhope',
+                'Bridge Pa Climate',
+                'Kopanga',
+                'Kaiapo Road',
+                'Farndon Rd Pump Station RF',
+                'Moteo',
+                'Napier CBD',
+                'Greenhill Ridge',
+                'Maraetotara River at Waimarama Road'
+            ]);
+
+            const [fromDate, setFromDate] = useState('');
+            const [toDate, setToDate] = useState('');
+
+            const [dailyData, setDailyData] = useState([]);
+            const [hourlyData, setHourlyData] = useState([]);
+            const [highResData, setHighResData] = useState([]);
+
+            const [loading, setLoading] = useState(false);
+            const [error, setError] = useState('');
+            const [warning, setWarning] = useState('');
+            const [viewMode, setViewMode] = useState('daily');
+            const [proxyOnline, setProxyOnline] = useState(false);
+            const [showContours, setShowContours] = useState(false); // Disabled by default - enable after data loads
+            const [ariSortConfigs, setAriSortConfigs] = useState({}); // Sort config per site { siteName: { key, direction } }
+
+            const abortControllerRef = useRef(null);
+            const autoRefreshIntervalRef = useRef(null);
+
+            const [lastDataFetchTime, setLastDataFetchTime] = useState(null);
+
+            // Initialize dates
+            useEffect(() => {
+                const today = new Date();
+                const tomorrow = new Date(today);
+                tomorrow.setDate(tomorrow.getDate() + 2);
+                const weekAgo = new Date(today);
+                weekAgo.setDate(weekAgo.getDate() - 7);
+
+                setToDate(tomorrow.toISOString().split('T')[0]);
+                setFromDate(weekAgo.toISOString().split('T')[0]);
+            }, []);
+
+            const filteredSites = useMemo(() => {
+                return sites.filter(site =>
+                    site.toLowerCase().includes(searchTerm.toLowerCase()) &&
+                    !selectedSites.includes(site)
+                );
+            }, [sites, searchTerm, selectedSites]);
+
+            const addSite = (site) => {
+                if (selectedSites.length >= 10) {
+                    setError('Maximum 10 sites allowed for comparison.');
+                    return;
+                }
+                setSelectedSites([...selectedSites, site]);
+                setSearchTerm('');
+            };
+
+            const removeSite = (site) => {
+                if (selectedSites.length <= 1) return;
+                setSelectedSites(selectedSites.filter(s => s !== site));
+            };
+
+            // ============================================
+            // DIRECT FETCH VIA LOCAL PROXY - FAST & RELIABLE
+            // ============================================
+            const fetchIndividualSiteData = async (site, from, to, signal) => {
+                // Format date with time - from starts at 00:00, to ends at 23:59
+                const fmtFrom = (d) => `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear().toString().slice(-2)} 00:00`;
+                const fmtTo = (d) => `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear().toString().slice(-2)} 23:59`;
+
+                // Use local proxy endpoint
+                const proxyUrl = `${LOCAL_PROXY_URL}/rainfall?site=${encodeURIComponent(site)}&from=${encodeURIComponent(fmtFrom(from))}&to=${encodeURIComponent(fmtTo(to))}`;
+
+                console.log(`🌐 Fetching ${site}...`);
+                const startTime = performance.now();
+
+                const response = await fetch(proxyUrl, { signal });
+
+                if (!response.ok) {
+                    throw new Error(`Server error: ${response.status} ${response.statusText}`);
+                }
+
+                const text = await response.text();
+                const elapsed = (performance.now() - startTime).toFixed(0);
+                console.log(`✓ ${site} loaded in ${elapsed}ms`);
+
+                const parser = new DOMParser();
+                const xmlDoc = parser.parseFromString(text, 'text/xml');
+
+                if (xmlDoc.querySelector('parsererror')) throw new Error('XML Parse Error');
+
+                const dataElements = xmlDoc.getElementsByTagName('E');
+
+                const points = [];
+                for (let i = 0; i < dataElements.length; i++) {
+                    const timeStr = dataElements[i].getElementsByTagName('T')[0]?.textContent;
+                    const valStr = dataElements[i].getElementsByTagName('I1')[0]?.textContent;
+
+                    if (timeStr && valStr) {
+                        const val = parseFloat(valStr);
+                        points.push({
+                            timestamp: timeStr,
+                            value: isNaN(val) ? 0 : val
+                        });
+                    }
+                }
+                return points;
+            };
+
+            const fetchRainfallData = async () => {
+                if (selectedSites.length === 0 || !fromDate || !toDate) {
+                    setError('Please select at least one site and specify both dates');
+                    return;
+                }
+
+                // Check proxy first
+                const isOnline = await checkProxyStatus();
+                if (!isOnline) {
+                    setError('Local proxy is not running. Please start it with: python hbrc_proxy.py');
+                    return;
+                }
+
+                if (abortControllerRef.current) {
+                    abortControllerRef.current.abort();
+                }
+                const controller = new AbortController();
+                abortControllerRef.current = controller;
+
+                setLoading(true);
+                setError('');
+                setWarning('');
+
+                const overallStart = performance.now();
+
+                try {
+                    const from = new Date(fromDate);
+                    const to = new Date(toDate);
+
+                    // Fetch all sites in parallel
+                    const promises = selectedSites.map(site =>
+                        fetchIndividualSiteData(site, from, to, controller.signal)
+                            .then(data => ({ status: 'fulfilled', value: data, site }))
+                            .catch(err => ({ status: 'rejected', reason: err, site }))
+                    );
+
+                    const settledResults = await Promise.allSettled(promises);
+
+                    if (controller.signal.aborted) return;
+
+                    const successResults = [];
+                    const failedSites = [];
+
+                    settledResults.forEach((res) => {
+                        if (res.status === 'fulfilled' && res.value.status === 'fulfilled') {
+                            successResults.push({ site: res.value.site, points: res.value.value });
+                        } else {
+                            const failData = res.value || res.reason;
+                            if (failData && failData.site) failedSites.push(failData.site);
+                        }
+                    });
+
+                    if (failedSites.length > 0) {
+                        setWarning(`Could not load data for: ${failedSites.join(', ')}. Try refreshing.`);
+                    }
+
+                    if (successResults.length === 0 && failedSites.length > 0) {
+                        throw new Error('All selected sites failed to load. Check the proxy server.');
+                    }
+
+                    // Daily Aggregation
+                    const masterDateMap = {};
+
+                    successResults.forEach(({ site, points }) => {
+                        points.forEach(pt => {
+                            const dateKey = pt.timestamp.split('T')[0];
+                            if (!masterDateMap[dateKey]) {
+                                masterDateMap[dateKey] = {
+                                    date: dateKey,
+                                    displayDate: new Date(dateKey).toLocaleDateString('en-NZ', { month: 'short', day: 'numeric' })
+                                };
+                            }
+                            masterDateMap[dateKey][site] = (masterDateMap[dateKey][site] || 0) + pt.value;
+                        });
+                    });
+
+                    const sortedDaily = Object.values(masterDateMap).sort((a, b) => new Date(a.date) - new Date(b.date));
+
+                    const processedDaily = [];
+                    const runningTotals = {};
+                    successResults.forEach(r => runningTotals[r.site] = 0);
+
+                    sortedDaily.forEach(day => {
+                        const entry = { ...day };
+                        successResults.forEach(({ site }) => {
+                            const val = day[site] || 0;
+                            runningTotals[site] += val;
+                            entry[`${site}_cumulative`] = runningTotals[site];
+                            entry[site] = val;
+                        });
+                        processedDaily.push(entry);
+                    });
+
+                    setDailyData(processedDaily);
+
+                    // Hourly Aggregation
+                    const hourlyMap = {};
+                    successResults.forEach(({ site, points }) => {
+                        points.forEach(pt => {
+                            const d = new Date(pt.timestamp);
+                            d.setMinutes(0, 0, 0);
+                            const hourKey = d.toISOString();
+
+                            if (!hourlyMap[hourKey]) {
+                                hourlyMap[hourKey] = {
+                                    rawTime: hourKey,
+                                    displayTime: d.toLocaleTimeString('en-NZ', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
+                                    sortTime: d.getTime()
+                                };
+                            }
+                            hourlyMap[hourKey][site] = (hourlyMap[hourKey][site] || 0) + pt.value;
+                        });
+                    });
+
+                    const sortedHourly = Object.values(hourlyMap).sort((a, b) => a.sortTime - b.sortTime);
+                    setHourlyData(sortedHourly);
+
+                    // High Resolution Data
+                    const highResMap = {};
+
+                    successResults.forEach(({ site, points }) => {
+                        points.forEach(pt => {
+                            const timeKey = pt.timestamp;
+                            if (!highResMap[timeKey]) {
+                                const d = new Date(timeKey);
+                                highResMap[timeKey] = {
+                                    rawTime: timeKey,
+                                    displayTime: d.toLocaleTimeString('en-NZ', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
+                                    sortTime: d.getTime()
+                                };
+                            }
+                            highResMap[timeKey][site] = pt.value;
+                        });
+                    });
+
+                    const sortedHighRes = Object.values(highResMap).sort((a, b) => a.sortTime - b.sortTime);
+                    setHighResData(sortedHighRes);
+
+                    const totalElapsed = (performance.now() - overallStart).toFixed(0);
+                    console.log(`✅ All data loaded in ${totalElapsed}ms`);
+
+                    // Record fetch time for auto-refresh
+                    setLastDataFetchTime(new Date());
+
+                    if (processedDaily.length === 0 && failedSites.length === 0) {
+                        setError('No rainfall recorded for these sites in this range.');
+                    }
+
+                } catch (err) {
+                    if (err.name !== 'AbortError') {
+                        console.error(err);
+                        setError(err.message || 'Unable to fetch data.');
+                    }
+                } finally {
+                    if (!controller.signal.aborted) {
+                        setLoading(false);
+                    }
+                }
+            };
+
+            const downloadCSV = () => {
+                let dataToDownload = dailyData;
+                let timeKey = 'date';
+
+                if (viewMode === 'highres') {
+                    dataToDownload = highResData;
+                    timeKey = 'rawTime';
+                } else if (viewMode === 'hourly') {
+                    dataToDownload = hourlyData;
+                    timeKey = 'rawTime';
+                }
+
+                if (dataToDownload.length === 0) return;
+
+                const availableSites = selectedSites.filter(s =>
+                    dataToDownload.some(row => row[s] !== undefined || row[`${s}_cumulative`] !== undefined)
+                );
+
+                const headers = ['Timestamp', ...availableSites];
+
+                const csvContent = [
+                    headers.join(','),
+                    ...dataToDownload.map(row => {
+                        const timeLabel = row[timeKey] || row.date || row.rawTime;
+                        const values = availableSites.map(s => (row[s] || 0).toFixed(viewMode === 'highres' ? 3 : 2));
+                        return [timeLabel, ...values].join(',');
+                    })
+                ].join('\n');
+
+                const blob = new Blob([csvContent], { type: 'text/csv' });
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `hbrc_rainfall_${viewMode}_${availableSites.length}sites.csv`;
+                a.click();
+            };
+
+            const stats = useMemo(() => {
+                if (dailyData.length === 0) return { highestTotal: { val: 0, site: '-' }, maxDaily: { val: 0, site: '-' }, avgTotal: 0, days: 0 };
+
+                let maxTotal = { val: 0, site: '-' };
+                let maxSingleDay = { val: 0, site: '-' };
+                let totalSum = 0;
+                let siteCount = 0;
+
+                selectedSites.forEach(site => {
+                    const hasData = dailyData.some(d => d[site] !== undefined);
+                    if (!hasData) return;
+
+                    siteCount++;
+                    const siteTotal = dailyData.reduce((sum, d) => sum + (d[site] || 0), 0);
+                    if (siteTotal > maxTotal.val) maxTotal = { val: siteTotal, site };
+
+                    const siteMax = Math.max(...dailyData.map(d => d[site] || 0));
+                    if (siteMax > maxSingleDay.val) maxSingleDay = { val: siteMax, site };
+
+                    totalSum += siteTotal;
+                });
+
+                // Calculate Max 1-Hour Rolling Total from high-res data
+                let maxHourly = { val: 0, site: '-', timeWindow: '-' };
+
+                // For each site, calculate rolling 60-minute totals using high-res data
+                selectedSites.forEach(site => {
+                    // Get all data points for this site, sorted by time
+                    const sitePoints = highResData
+                        .filter(pt => pt[site] !== undefined && pt[site] > 0)
+                        .map(pt => ({ time: pt.sortTime, value: pt[site] || 0 }))
+                        .sort((a, b) => a.time - b.time);
+
+                    if (sitePoints.length === 0) return;
+
+                    // Use sliding window to find max 60-minute rolling total
+                    const HOUR_MS = 60 * 60 * 1000;
+
+                    for (let i = 0; i < sitePoints.length; i++) {
+                        const windowStart = sitePoints[i].time;
+                        const windowEnd = windowStart + HOUR_MS;
+
+                        // Sum all points within this 60-minute window
+                        let windowTotal = 0;
+                        let lastPointTime = windowStart;
+                        for (let j = i; j < sitePoints.length && sitePoints[j].time < windowEnd; j++) {
+                            windowTotal += sitePoints[j].value;
+                            lastPointTime = sitePoints[j].time;
+                        }
+
+                        if (windowTotal > maxHourly.val) {
+                            const startTime = new Date(windowStart);
+                            const endTime = new Date(windowStart + HOUR_MS);
+                            const formatTime = (d) => d.toLocaleTimeString('en-NZ', { hour: '2-digit', minute: '2-digit', hour12: false });
+                            const formatDate = (d) => d.toLocaleDateString('en-NZ', { day: 'numeric', month: 'short' });
+
+                            maxHourly = {
+                                val: windowTotal,
+                                site: site,
+                                timeWindow: `${formatDate(startTime)} ${formatTime(startTime)} - ${formatTime(endTime)}`
+                            };
+                        }
+                    }
+                });
+
+                return {
+                    highestTotal: maxTotal,
+                    maxDaily: maxSingleDay,
+                    maxHourly: maxHourly,
+                    days: dailyData.length
+                };
+            }, [dailyData, selectedSites, hourlyData]);
+
+            // Calculate 48hr rainfall accumulation per site for map marker sizing and labels
+            const rainfall12hr = useMemo(() => {
+                if (highResData.length === 0) return {};
+
+                const now = highResData.length > 0 ? Math.max(...highResData.map(d => d.sortTime)) : Date.now();
+                const fortyEightHoursAgo = now - (48 * 60 * 60 * 1000);
+
+                const accumulation = {};
+                selectedSites.forEach(site => {
+                    const siteTotal = highResData
+                        .filter(pt => pt.sortTime >= fortyEightHoursAgo && pt[site] !== undefined)
+                        .reduce((sum, pt) => sum + (pt[site] || 0), 0);
+                    accumulation[site] = siteTotal;
+                });
+
+                return accumulation;
+            }, [highResData, selectedSites]);
+
+            // ARI Analysis for ALL sites that have ARI tables - returns object keyed by site name
+            const ariAnalysisBySite = useMemo(() => {
+                if (highResData.length === 0) return {};
+
+                const results = {};
+
+                // Process each selected site that has an ARI table
+                selectedSites.forEach(siteName => {
+                    if (!ARI_TABLES[siteName]) return;
+
+                    const ariTable = ARI_TABLES[siteName];
+                    const allEvents = [];
+
+                    // For each duration, find ALL qualifying events
+                    ariTable.durationMinutes.forEach((duration, durationIndex) => {
+                        // Get minimum threshold for this duration (ARI 1.58 yr depth)
+                        const minThreshold = ariTable.data[0].depths[durationIndex];
+
+                        // Find all events exceeding this threshold
+                        const events = findAllQualifyingEvents(highResData, siteName, duration, minThreshold);
+
+                        events.forEach(event => {
+                            const ariResult = lookupARI(event.rainfall, durationIndex, ariTable);
+
+                            allEvents.push({
+                                duration: ariTable.durations[durationIndex],
+                                durationMinutes: duration,
+                                startTime: event.startTime,
+                                endTime: event.endTime,
+                                timeWindow: `${formatEventTime(event.startTime)} - ${formatEventTime(event.endTime)}`,
+                                rainfall: event.rainfall,
+                                ari: ariResult.ari,
+                                aep: ariResult.aep,
+                                ariLabel: ariResult.label,
+                                color: getARISeverityColor(ariResult.ari)
+                            });
+                        });
+                    });
+
+                    if (allEvents.length > 0) {
+                        results[siteName] = allEvents;
+                        console.log(`📊 ARI Analysis for ${siteName} - ${allEvents.length} events detected`);
+                    }
+                });
+
+                return results;
+            }, [highResData, selectedSites]);
+
+            // Get sorted events for a specific site
+            const getSortedAriEvents = (siteName) => {
+                const events = ariAnalysisBySite[siteName];
+                if (!events || events.length === 0) return [];
+
+                const sortConfig = ariSortConfigs[siteName] || { key: 'ari', direction: 'desc' };
+
+                return [...events].sort((a, b) => {
+                    let comparison = 0;
+
+                    switch (sortConfig.key) {
+                        case 'duration':
+                            comparison = a.durationMinutes - b.durationMinutes;
+                            break;
+                        case 'time':
+                            comparison = a.startTime - b.startTime;
+                            break;
+                        case 'rainfall':
+                            comparison = a.rainfall - b.rainfall;
+                            break;
+                        case 'ari':
+                        default:
+                            comparison = (a.ari || 0) - (b.ari || 0);
+                            break;
+                    }
+
+                    return sortConfig.direction === 'asc' ? comparison : -comparison;
+                });
+            };
+
+            // Handle ARI table sort for a specific site
+            const handleAriSort = (siteName, key) => {
+                setAriSortConfigs(prev => {
+                    const currentConfig = prev[siteName] || { key: 'ari', direction: 'desc' };
+                    return {
+                        ...prev,
+                        [siteName]: {
+                            key,
+                            direction: currentConfig.key === key && currentConfig.direction === 'desc' ? 'asc' : 'desc'
+                        }
+                    };
+                });
+            };
+
+            // Auto-refresh data every 1 hour after last fetch
+            useEffect(() => {
+                // Clear any existing interval
+                if (autoRefreshIntervalRef.current) {
+                    clearInterval(autoRefreshIntervalRef.current);
+                    autoRefreshIntervalRef.current = null;
+                }
+
+                // Only set up auto-refresh if we have fetched data at least once
+                if (lastDataFetchTime) {
+                    const ONE_HOUR_MS = 60 * 60 * 1000;
+
+                    // Schedule refresh 1 hour from last fetch
+                    const timeSinceLastFetch = Date.now() - lastDataFetchTime.getTime();
+                    const timeUntilNextFetch = Math.max(0, ONE_HOUR_MS - timeSinceLastFetch);
+
+                    console.log(`🔄 Auto-refresh scheduled in ${Math.round(timeUntilNextFetch / 60000)} minutes`);
+
+                    const timeoutId = setTimeout(() => {
+                        console.log('🔄 Auto-refreshing data...');
+                        fetchRainfallData();
+
+                        // Set up recurring interval after first timeout
+                        autoRefreshIntervalRef.current = setInterval(() => {
+                            console.log('🔄 Auto-refreshing data...');
+                            fetchRainfallData();
+                        }, ONE_HOUR_MS);
+                    }, timeUntilNextFetch);
+
+                    return () => {
+                        clearTimeout(timeoutId);
+                        if (autoRefreshIntervalRef.current) {
+                            clearInterval(autoRefreshIntervalRef.current);
+                        }
+                    };
+                }
+            }, [lastDataFetchTime]);
+
+            let currentChartData = dailyData;
+            if (viewMode === 'highres') currentChartData = highResData;
+            if (viewMode === 'hourly') currentChartData = hourlyData;
+
+            return (
+                <div className="min-h-screen bg-slate-50 text-slate-900 p-4 md:p-8" style={{ fontFamily: 'system-ui, sans-serif' }}>
+                    <div className="max-w-6xl mx-auto space-y-6">
+
+                        {/* Header Section */}
+                        <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                            <div className="flex items-center gap-4">
+                                <div className="p-3 bg-blue-600 rounded-xl text-white">
+                                    <Droplets size={32} />
+                                </div>
+                                <div>
+                                    <h1 className="text-2xl font-bold tracking-tight">HBRC Rainfall Explorer</h1>
+                                    <p className="text-slate-500 text-sm">⚡ Fast Mode - Local Proxy Active</p>
+                                </div>
+                            </div>
+                            <div className="flex gap-2">
+                                <button
+                                    onClick={() => window.open('https://www.hbrc.govt.nz/environment/rainfall/', '_blank')}
+                                    className="px-4 py-2 text-sm font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg flex items-center gap-2 transition-all"
+                                >
+                                    <ExternalLink size={16} /> Official Site
+                                </button>
+                            </div>
+                        </header>
+
+                        {/* Map Section - Full Width */}
+                        <section className="bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+                            <div className="flex items-center gap-2 mb-3 px-2">
+                                <MapPin size={18} className="text-blue-600" />
+                                <h3 className="font-bold text-slate-800">
+                                    Station Map
+                                    {highResData.length > 0 && (
+                                        <span className="font-normal text-slate-500 text-sm ml-2">- label shows the last 48hr rainfall depth in the requested data</span>
+                                    )}
+                                </h3>
+                            </div>
+                            <div style={{ height: showContours ? '800px' : '400px', transition: 'height 0.3s ease' }}>
+                                <MapComponent selectedSites={selectedSites} allSites={ALL_SITES} colorMap={selectedSites.reduce((acc, site, i) => ({ ...acc, [site]: COLORS[i % COLORS.length] }), {})} rainfallData={rainfall12hr} showContours={showContours} />
+                            </div>
+                            {/* Map Controls & Legend */}
+                            <div className="mt-3 pt-3 border-t border-slate-100 px-2">
+                                {/* Contour Toggle */}
+                                <div className="flex items-center justify-between mb-3">
+                                    <label className="flex items-center gap-2 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={showContours}
+                                            onChange={(e) => setShowContours(e.target.checked)}
+                                            className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
+                                        />
+                                        <span className="text-sm font-medium text-slate-700">Show Rainfall Contours (Interpolated)</span>
+                                    </label>
+                                    {showContours && rainfall12hr && Object.keys(rainfall12hr).length >= 3 && (
+                                        <span className="text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded">⚠ Contours are estimated</span>
+                                    )}
+                                </div>
+                                {/* Contour Legend */}
+                                {showContours && rainfall12hr && Object.keys(rainfall12hr).length >= 3 && (() => {
+                                    // Calculate dynamic range from actual data
+                                    const values = Object.values(rainfall12hr).filter(v => typeof v === 'number');
+                                    if (values.length < 2) return null;
+                                    const minVal = Math.floor(Math.min(...values));
+                                    const maxVal = Math.ceil(Math.max(...values));
+
+                                    return (
+                                        <div className="mb-3 p-2 bg-slate-50 rounded-lg">
+                                            <span className="text-xs font-bold text-slate-500 block mb-2">Rainfall Intensity:</span>
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-xs text-slate-600">{minVal}mm</span>
+                                                <div
+                                                    className="flex-1 h-4 rounded"
+                                                    style={{
+                                                        background: 'linear-gradient(to right, #ffffcc, #ffeda0, #fed976, #feb24c, #fd8d3c, #41b6c4, #1d91c0, #225ea8, #0c2c84)',
+                                                        border: '1px solid #ccc'
+                                                    }}
+                                                />
+                                                <span className="text-xs text-slate-600">{maxVal}mm</span>
+                                            </div>
+                                        </div>
+                                    );
+                                })()}
+                                {/* Site Legend */}
+                                <div className="flex flex-wrap gap-3">
+                                    {selectedSites.map((site, i) => (
+                                        <div key={site} className="flex items-center gap-1.5 text-xs text-slate-600">
+                                            <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: COLORS[i % COLORS.length] }} />
+                                            <span className="truncate" style={{ maxWidth: '120px' }} title={site}>{site}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </section>
+
+                        {/* Control Panel */}
+                        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                            <div className="lg:col-span-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                                <h3 className="font-semibold flex items-center gap-2 text-slate-700">
+                                    <Filter size={18} /> Configuration
+                                </h3>
+
+                                <div className="space-y-3">
+                                    <div>
+                                        <label className="text-xs font-bold uppercase text-slate-400 mb-1 block">Add Site (Max 10)</label>
+                                        <div className="relative">
+                                            <div style={{ position: 'absolute', left: '12px', top: '10px', color: '#94a3b8' }}>
+                                                <Search size={16} />
+                                            </div>
+                                            <input
+                                                type="text"
+                                                placeholder="Search site name..."
+                                                className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition-all"
+                                                value={searchTerm}
+                                                onChange={(e) => setSearchTerm(e.target.value)}
+                                            />
+                                            {searchTerm && filteredSites.length > 0 && (
+                                                <div className="absolute z-20 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-xl max-h-48 overflow-y-auto">
+                                                    {filteredSites.slice(0, 10).map(s => (
+                                                        <button
+                                                            key={s}
+                                                            onClick={() => addSite(s)}
+                                                            className="w-full px-4 py-2 text-left text-sm hover:bg-blue-50 flex items-center justify-between"
+                                                        >
+                                                            {s} <Plus size={14} className="text-blue-500" />
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <label className="text-xs font-bold uppercase text-slate-400 mb-1 block">Selected Stations</label>
+                                        <div className="flex flex-wrap gap-2">
+                                            {selectedSites.map((site, i) => (
+                                                <div key={site} className="flex items-center gap-1.5 px-3 py-1 bg-slate-100 border border-slate-200 rounded-full text-xs font-bold">
+                                                    <div className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: COLORS[i % COLORS.length] }} />
+                                                    <span className="truncate" style={{ maxWidth: '150px' }}>{site}</span>
+                                                    {selectedSites.length > 1 && (
+                                                        <button onClick={() => removeSite(site)} className="text-slate-400 hover:text-red-500 ml-1">
+                                                            <XIcon size={14} />
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-3 pt-2">
+                                        <div>
+                                            <label className="text-xs font-bold uppercase text-slate-400 mb-1 block">From</label>
+                                            <input
+                                                type="date"
+                                                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm"
+                                                value={fromDate}
+                                                onChange={(e) => setFromDate(e.target.value)}
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-xs font-bold uppercase text-slate-400 mb-1 block">To</label>
+                                            <input
+                                                type="date"
+                                                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm"
+                                                value={toDate}
+                                                onChange={(e) => setToDate(e.target.value)}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <button
+                                        onClick={fetchRainfallData}
+                                        disabled={loading}
+                                        className="w-full py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white rounded-xl font-bold shadow-lg flex items-center justify-center gap-2 transition-all"
+                                        style={{ boxShadow: '0 4px 14px 0 rgba(59, 130, 246, 0.3)' }}
+                                    >
+                                        <span className={loading ? 'animate-spin' : ''}>
+                                            <RefreshCw size={20} />
+                                        </span>
+                                        {loading ? 'Fetching...' : `Compare ${selectedSites.length} Sites`}
+                                    </button>
+                                </div>
+
+                                {error && (
+                                    <div className="p-4 bg-red-50 border border-red-100 rounded-xl flex gap-3 text-red-800 text-sm">
+                                        <AlertCircle size={20} className="shrink-0" />
+                                        <p>{error}</p>
+                                    </div>
+                                )}
+
+                                {warning && !error && (
+                                    <div className="p-4 bg-amber-50 border border-amber-100 rounded-xl flex gap-3 text-amber-800 text-sm">
+                                        <WifiOff size={20} className="shrink-0" />
+                                        <p>{warning}</p>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="lg:col-span-8 space-y-6">
+
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                    {[
+                                        { label: 'Highest Total', val: stats.highestTotal.val.toFixed(1), sub: stats.highestTotal.site, unit: 'mm', color: 'text-blue-600', IconComp: Droplets },
+                                        { label: 'Peak Daily', val: stats.maxDaily.val.toFixed(1), sub: stats.maxDaily.site, unit: 'mm', color: 'text-slate-800', IconComp: TrendingUp },
+                                        { label: 'Highest 1hr', val: stats.maxHourly ? stats.maxHourly.val.toFixed(1) : '0.0', sub: stats.maxHourly ? `${stats.maxHourly.site} | ${stats.maxHourly.timeWindow}` : '-', unit: 'mm', color: 'text-slate-800', IconComp: Zap },
+                                        { label: 'Days Covered', val: stats.days, sub: 'Date Range', unit: 'days', color: 'text-slate-800', IconComp: Calendar },
+                                    ].map((stat, i) => (
+                                        <div key={i} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                                            <div>
+                                                <div className="flex items-center gap-2 text-slate-400 mb-1">
+                                                    <stat.IconComp size={14} />
+                                                    <span style={{ fontSize: '10px' }} className="font-bold uppercase tracking-wider">{stat.label}</span>
+                                                </div>
+                                                <div className="flex items-baseline gap-1">
+                                                    <span className={`text-xl font-bold ${stat.color}`}>{stat.val}</span>
+                                                    <span className="text-xs text-slate-400 font-medium">{stat.unit}</span>
+                                                </div>
+                                            </div>
+                                            <div className="mt-2 text-slate-500 font-medium truncate border-t border-slate-100 pt-2" style={{ fontSize: '10px' }} title={stat.sub}>
+                                                {stat.sub}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+
+
+
+                                <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200" style={{ minHeight: '450px' }}>
+                                    <div className="flex flex-col sm:flex-row items-center justify-between mb-6 gap-4">
+                                        <div>
+                                            <h3 className="font-bold text-slate-800">Rainfall Analysis</h3>
+                                            <p style={{ fontSize: '10px' }} className="text-slate-400 font-bold uppercase tracking-widest mt-1">
+                                                {viewMode === 'daily' ? 'Daily Aggregated Totals' :
+                                                    viewMode === 'hourly' ? 'Hourly Aggregated Totals' :
+                                                        viewMode === 'cumulative' ? 'Cumulative Accumulation' :
+                                                            'High Resolution Intervals'}
+                                            </p>
+                                        </div>
+                                        <div className="flex bg-slate-100 p-1 rounded-lg">
+                                            {['daily', 'hourly', 'highres', 'cumulative'].map(mode => (
+                                                <button
+                                                    key={mode}
+                                                    onClick={() => setViewMode(mode)}
+                                                    className={`px-3 py-1.5 text-xs font-bold rounded-md transition-all ${viewMode === mode ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                                                >
+                                                    {mode === 'highres' ? 'High Res' : mode.charAt(0).toUpperCase() + mode.slice(1)}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    <div style={{ height: '350px', width: '100%' }}>
+                                        {currentChartData.length > 0 ? (
+                                            <ResponsiveContainer width="100%" height="100%">
+                                                <LineChart data={currentChartData}>
+                                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                                                    <XAxis
+                                                        dataKey={(viewMode === 'highres' || viewMode === 'hourly') ? 'displayTime' : 'displayDate'}
+                                                        tick={{ fontSize: 10, fill: '#64748b' }}
+                                                        axisLine={false}
+                                                        tickLine={false}
+                                                        tickMargin={10}
+                                                        interval="preserveStartEnd"
+                                                        minTickGap={30}
+                                                    />
+                                                    <YAxis
+                                                        tick={{ fontSize: 10, fill: '#64748b' }}
+                                                        axisLine={false}
+                                                        tickLine={false}
+                                                        label={{ value: 'Rainfall (mm)', angle: -90, position: 'insideLeft', fontSize: 10, fill: '#94a3b8' }}
+                                                    />
+                                                    <Tooltip
+                                                        contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                                                        itemStyle={{ fontSize: '11px', fontWeight: 'bold' }}
+                                                        labelStyle={{ marginBottom: '5px', fontWeight: 'bold', color: '#1e293b' }}
+                                                        formatter={(value, name) => [value != null ? value.toFixed(2) + ' mm' : '0.00 mm', name]}
+                                                    />
+                                                    <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '20px' }} />
+
+                                                    {selectedSites.map((site, idx) => (
+                                                        <Line
+                                                            key={site}
+                                                            type="monotone"
+                                                            dataKey={viewMode === 'cumulative' ? `${site}_cumulative` : site}
+                                                            stroke={COLORS[idx % COLORS.length]}
+                                                            strokeWidth={viewMode === 'highres' ? 1.5 : (viewMode === 'cumulative' ? 3 : 2)}
+                                                            dot={viewMode === 'daily' ? { r: 2 } : false}
+                                                            name={site}
+                                                            activeDot={{ r: 5 }}
+                                                            connectNulls={true}
+                                                        />
+                                                    ))}
+                                                </LineChart>
+                                            </ResponsiveContainer>
+                                        ) : (
+                                            <div className="h-full flex flex-col items-center justify-center text-slate-300 space-y-2">
+                                                <Droplets size={48} />
+                                                <p className="font-medium">Load data to visualize.</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        {dailyData.length > 0 && (
+                            <section className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                                <div className="p-6 border-b border-slate-100 flex items-center justify-between">
+                                    <div>
+                                        <h3 className="font-bold text-slate-800">Daily Summary Table</h3>
+                                        <p style={{ fontSize: '10px' }} className="text-slate-400 mt-0.5">Note: Table always shows daily totals.</p>
+                                    </div>
+                                    <button
+                                        onClick={downloadCSV}
+                                        className="flex items-center gap-2 text-sm font-bold text-blue-600 hover:text-blue-700 transition-colors"
+                                    >
+                                        <Download size={16} /> Export CSV
+                                    </button>
+                                </div>
+                                <div className="overflow-x-auto" style={{ maxHeight: '384px', overflowY: 'auto' }}>
+                                    <table className="w-full text-left text-sm">
+                                        <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-widest sticky top-0" style={{ fontSize: '10px' }}>
+                                            <tr>
+                                                <th className="px-6 py-4 bg-slate-50">Date</th>
+                                                {selectedSites.map((site, i) => (
+                                                    <th key={site} className="px-6 py-4 text-right bg-slate-50">
+                                                        <span className="block truncate" style={{ color: COLORS[i % COLORS.length], maxWidth: '120px' }}>
+                                                            {site} (mm)
+                                                        </span>
+                                                    </th>
+                                                ))}
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {dailyData.map((day, i) => (
+                                                <tr key={i} className="hover:bg-slate-50 transition-colors">
+                                                    <td className="px-6 py-4 font-medium">{new Date(day.date).toLocaleDateString('en-NZ', { dateStyle: 'long' })}</td>
+                                                    {selectedSites.map(site => (
+                                                        <td key={site} className="px-6 py-4 text-right">
+                                                            <span className={`${(day[site] || 0) > 0 ? 'font-bold text-slate-700' : 'text-slate-300'}`}>
+                                                                {(day[site] !== undefined) ? (day[site] || 0).toFixed(1) : '-'}
+                                                            </span>
+                                                        </td>
+                                                    ))}
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </section>
+                        )}
+
+                        {/* ARI Analysis Panels - One for each site with ARI data, sorted A-Z by site name */}
+                        {Object.keys(ariAnalysisBySite).length > 0 && Object.entries(ariAnalysisBySite).sort((a, b) => a[0].localeCompare(b[0])).map(([siteName, events]) => {
+                            const sortConfig = ariSortConfigs[siteName] || { key: 'ari', direction: 'desc' };
+                            const sortedEvents = getSortedAriEvents(siteName);
+
+                            return (
+                                <section key={siteName} className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                                    <div className="flex items-center gap-2 mb-4">
+                                        <Zap size={18} className="text-amber-500" />
+                                        <h3 className="font-bold text-slate-800">ARI Analysis - {siteName}</h3>
+                                        <span className="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded">
+                                            {events.length} Event{events.length !== 1 ? 's' : ''} Detected
+                                        </span>
+                                    </div>
+                                    <p className="text-xs text-slate-500 mb-3">
+                                        Events exceeding ARI 1.58 year threshold. Click column headers to sort.
+                                    </p>
+                                    <div className="overflow-x-auto" style={{ maxHeight: '400px', overflowY: 'auto' }}>
+                                        <table className="w-full text-xs">
+                                            <thead className="sticky top-0 bg-slate-50">
+                                                <tr className="border-b-2 border-slate-200">
+                                                    <th
+                                                        className="text-left py-2 px-3 font-semibold text-slate-600 cursor-pointer hover:bg-slate-100 select-none"
+                                                        onClick={() => handleAriSort(siteName, 'duration')}
+                                                    >
+                                                        Duration {sortConfig.key === 'duration' && (sortConfig.direction === 'asc' ? '↑' : '↓')}
+                                                    </th>
+                                                    <th
+                                                        className="text-left py-2 px-3 font-semibold text-slate-600 cursor-pointer hover:bg-slate-100 select-none"
+                                                        onClick={() => handleAriSort(siteName, 'time')}
+                                                    >
+                                                        Time Window {sortConfig.key === 'time' && (sortConfig.direction === 'asc' ? '↑' : '↓')}
+                                                    </th>
+                                                    <th
+                                                        className="text-right py-2 px-3 font-semibold text-slate-600 cursor-pointer hover:bg-slate-100 select-none"
+                                                        onClick={() => handleAriSort(siteName, 'rainfall')}
+                                                    >
+                                                        Rainfall {sortConfig.key === 'rainfall' && (sortConfig.direction === 'asc' ? '↑' : '↓')}
+                                                    </th>
+                                                    <th
+                                                        className="text-right py-2 px-3 font-semibold text-slate-600 cursor-pointer hover:bg-slate-100 select-none"
+                                                        onClick={() => handleAriSort(siteName, 'ari')}
+                                                    >
+                                                        Est. ARI {sortConfig.key === 'ari' && (sortConfig.direction === 'asc' ? '↑' : '↓')}
+                                                    </th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {sortedEvents.map((row, idx) => (
+                                                    <tr key={idx} className="border-b border-slate-100 hover:bg-slate-50" style={{ backgroundColor: row.color }}>
+                                                        <td className="py-2 px-3 font-semibold text-slate-700">{row.duration}</td>
+                                                        <td className="py-2 px-3 text-slate-600 font-mono text-xs">{row.timeWindow}</td>
+                                                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-800">{row.rainfall.toFixed(1)} mm</td>
+                                                        <td className="py-2 px-3 text-right font-bold text-slate-800">{row.ariLabel}</td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    <div className="mt-3 flex flex-wrap gap-3 text-xs text-slate-500">
+                                        <div className="flex items-center gap-1">
+                                            <div className="w-3 h-3 rounded" style={{ backgroundColor: '#dcfce7' }} />
+                                            <span>1.58-2 yr</span>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                            <div className="w-3 h-3 rounded" style={{ backgroundColor: '#fef9c3' }} />
+                                            <span>2-5 yr</span>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                            <div className="w-3 h-3 rounded" style={{ backgroundColor: '#fed7aa' }} />
+                                            <span>5-10 yr</span>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                            <div className="w-3 h-3 rounded" style={{ backgroundColor: '#fecaca' }} />
+                                            <span>10-20 yr</span>
+                                        </div>
+                                        <div className="flex items-center gap-1">
+                                            <div className="w-3 h-3 rounded" style={{ backgroundColor: '#fca5a5' }} />
+                                            <span>20+ yr</span>
+                                        </div>
+                                    </div>
+                                </section>
+                            );
+                        })}
+
+                        <footer className="text-center text-slate-400 text-xs py-8 space-y-1">
+                            <p>© {new Date().getFullYear()} HBRC Rainfall Data Explorer</p>
+                            <div className="flex items-center justify-center gap-2 mt-2">
+                                <Info size={12} />
+                                <p style={{ maxWidth: '28rem' }} className="mx-auto">Using local proxy for fast, reliable data access.</p>
+                            </div>
+                        </footer>
+                    </div>
+                </div>
+            );
+        };
+
+        // Render the app
+        const container = document.getElementById('root');
+        const root = ReactDOM.createRoot(container);
+        root.render(React.createElement(App));
+    </script>
+</body>
+
+</html>
