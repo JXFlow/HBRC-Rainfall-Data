@@ -591,94 +591,60 @@
             return '#fca5a5'; // red - very rare
         };
 
-        // Generate contour isobands from rainfall data points
+        // Only actual finite readings count; zero is a valid measurement.
+        const accumulateRainfall = (points, sites) => {
+            const times = points.map(p => p.sortTime).filter(Number.isFinite);
+            if (!times.length) return {};
+            const start = Math.max(...times) - 48 * 60 * 60 * 1000;
+            const totals = {};
+            sites.forEach(site => {
+                const readings = points.filter(p => p.sortTime >= start && Number.isFinite(p[site]));
+                if (readings.length) totals[site] = readings.reduce((sum, p) => sum + p[site], 0);
+            });
+            return totals;
+        };
+
+        const contourCoverage = (rainfallData, allSites) => {
+            const features = Object.entries(rainfallData || {}).flatMap(([name, rainfall]) => {
+                const site = allSites.find(s => s.name === name);
+                return site && site.hasCoords && Number.isFinite(site.lon) && Number.isFinite(site.lat) && Number.isFinite(rainfall)
+                    ? [turf.point([site.lon, site.lat], { rainfall })] : [];
+            });
+            const points = turf.featureCollection(features);
+            const hull = features.length >= 3 ? turf.convex(points) : null;
+            return { points, hull };
+        };
+
+        // Limit isobands to the convex hull of gauges with observations.
         const generateContours = (rainfallData, allSites) => {
-            if (!rainfallData || Object.keys(rainfallData).length < 3) {
-                console.log('Not enough data points for contour generation (need at least 3)');
-                return null;
-            }
-
             try {
-                // Create GeoJSON point features from rainfall data
-                const features = [];
-                Object.entries(rainfallData).forEach(([siteName, rainfall]) => {
-                    const siteInfo = allSites.find(s => s.name === siteName);
-                    if (siteInfo && siteInfo.hasCoords && rainfall !== undefined) {
-                        features.push(turf.point([siteInfo.lon, siteInfo.lat], { rainfall: rainfall }));
-                    }
+                const { points, hull } = contourCoverage(rainfallData, allSites);
+                if (!hull) return null;
+                const values = points.features.map(f => f.properties.rainfall);
+                const minVal = Math.min(...values), maxVal = Math.max(...values);
+                // Turf isobands require distinct breaks; uniform rainfall fills the hull directly.
+                if (minVal === maxVal) {
+                    hull.properties = { rainfall: `${minVal}-${maxVal}` };
+                    return turf.featureCollection([hull]);
+                }
+                const breaks = Array.from({ length: 26 }, (_, i) => minVal + (maxVal - minVal) * i / 25);
+                const grid = turf.interpolate(points, 1, {
+                    gridType: 'point', property: 'rainfall', units: 'kilometers'
                 });
-
-                if (features.length < 3) {
-                    console.log('Not enough valid coordinate points for contour generation');
-                    return null;
-                }
-
-                const pointCollection = turf.featureCollection(features);
-
-                // Calculate dynamic contour breaks based on actual data range
-                const rainfallValues = features.map(f => f.properties.rainfall);
-                const minVal = Math.floor(Math.min(...rainfallValues));
-                const maxVal = Math.ceil(Math.max(...rainfallValues));
-                const range = maxVal - minVal;
-
-                // Create 20-25 evenly-spaced breaks for more detail
-                const numBreaks = Math.min(25, Math.max(20, Math.ceil(range * 2)));
-                const step = range / numBreaks;
-                const dynamicBreaks = [];
-                for (let i = 0; i <= numBreaks; i++) {
-                    dynamicBreaks.push(Math.round((minVal + (i * step)) * 10) / 10);
-                }
-
-                console.log(`🗺️ Data range: ${minVal}-${maxVal}mm, using ${dynamicBreaks.length} breaks:`, dynamicBreaks);
-
-                // Step 1: Create bounding box that includes ALL sites with coordinates (not just data points)
-                // This ensures contours extend to cover all visible stations
-                const allSiteCoords = allSites.filter(s => s.hasCoords).map(s => [s.lon, s.lat]);
-                const allSitePoints = turf.featureCollection(allSiteCoords.map(c => turf.point(c)));
-                const fullBbox = turf.bbox(allSitePoints);
-
-                // Use the larger of data bbox or all-sites bbox, plus buffer
-                const dataBbox = turf.bbox(pointCollection);
-                const combinedBbox = [
-                    Math.min(fullBbox[0], dataBbox[0]),
-                    Math.min(fullBbox[1], dataBbox[1]),
-                    Math.max(fullBbox[2], dataBbox[2]),
-                    Math.max(fullBbox[3], dataBbox[3])
-                ];
-
-                // Large buffer so contours extend well beyond visible map area for seamless panning
-                const BUFFER = 1.0; // ~110km buffer
-                const paddedBbox = [
-                    combinedBbox[0] - BUFFER,
-                    combinedBbox[1] - BUFFER,
-                    combinedBbox[2] + BUFFER,
-                    combinedBbox[3] + BUFFER
-                ];
-
-                // Step 2: Interpolate scattered points to a grid using IDW
-                const cellSize = 1; // 1km resolution for more detail
-                const options = {
-                    gridType: 'point',
-                    property: 'rainfall',
-                    units: 'kilometers',
-                    bbox: paddedBbox
-                };
-
-                const interpolatedGrid = turf.interpolate(pointCollection, cellSize, options);
-                console.log(`📊 Interpolated to ${interpolatedGrid.features.length} grid points`);
-
-                // Step 3: Generate ISOBANDS (filled polygons) using DYNAMIC breaks
-                const isobands = turf.isobands(interpolatedGrid, dynamicBreaks, { zProperty: 'rainfall' });
-                console.log(`✅ Generated ${isobands.features.length} contour polygons`);
-
-                return isobands;
+                const bands = turf.isobands(grid, breaks, { zProperty: 'rainfall' });
+                const clipped = bands.features.map(band => {
+                    const result = turf.intersect(band, hull);
+                    if (result) result.properties = band.properties;
+                    return result;
+                }).filter(Boolean);
+                return turf.featureCollection(clipped);
             } catch (err) {
                 console.error('Contour generation error:', err);
                 return null;
             }
         };
 
-        const MapComponent = ({ selectedSites, allSites, colorMap, rainfallData, showContours }) => {
+        const MapComponent = ({ selectedSites, allSites, colorMap, rainfallData, showContours, onContourStatus }) => {
             const mapRef = useRef(null);
             const mapInstanceRef = useRef(null);
             const markersRef = useRef({});
@@ -737,6 +703,7 @@
                     debugLayerRef.current = null;
                 }
 
+                onContourStatus('idle');
                 // Generate and display contours if enabled and data available
                 const dataCount = rainfallData ? Object.keys(rainfallData).length : 0;
                 console.log(`🔍 Contour check: showContours=${showContours}, dataCount=${dataCount}`);
@@ -744,27 +711,6 @@
                 if (showContours && rainfallData && dataCount >= 3) {
                     try {
                         console.log('🗺️ Starting contour generation...');
-
-                        // INDEPENDENT DEBUG: Draw a yellow box around the sites
-                        if (allSites.length > 0) {
-                            const lats = [], lons = [];
-                            Object.keys(rainfallData).forEach(name => {
-                                const s = allSites.find(site => site.name === name);
-                                if (s && s.hasCoords) { lats.push(s.lat); lons.push(s.lon); }
-                            });
-
-                            if (lats.length > 0) {
-                                const minLat = Math.min(...lats) - 0.5;
-                                const maxLat = Math.max(...lats) + 0.5;
-                                const minLon = Math.min(...lons) - 0.5;
-                                const maxLon = Math.max(...lons) + 0.5;
-
-                                const bounds = [[minLat, minLon], [maxLat, maxLon]];
-                                // Debug box - remove in production
-                                const debugLayer = L.rectangle(bounds, { color: 'yellow', weight: 2, fill: false, dashArray: '5, 5' }).addTo(map);
-                                debugLayerRef.current = debugLayer;
-                            }
-                        }
 
                         const contours = generateContours(rainfallData, allSites);
 
@@ -810,11 +756,14 @@
                             }).addTo(map);
 
                             contourLayerRef.current = contourLayer;
+                            onContourStatus('shown');
                             console.log('✅ Contour polygons added to map');
                         } else {
+                            onContourStatus('unavailable');
                             console.log('⚠️ No contour polygons generated');
                         }
                     } catch (err) {
+                        onContourStatus('unavailable');
                         console.error('❌ Error generating/displaying contours:', err);
                         // Don't crash the page, just skip contours
                     }
@@ -923,9 +872,10 @@
                             markerSize = Math.round(12 + (normalizedRainfall * 18));
                         }
 
-                        const popupContent = hasRainfallData
+                        const siteHasRainfallData = Number.isFinite(rainfallData?.[siteName]);
+                        const popupContent = siteHasRainfallData
                             ? `<b>${siteInfo.name}</b><br/>48hr: ${rainfallAmount.toFixed(1)} mm`
-                            : `<b>${siteInfo.name}</b>`;
+                            : `<b>${siteInfo.name}</b><br/>48hr: No observations`;
 
                         // Add the marker
                         const marker = L.marker([siteInfo.lat, siteInfo.lon], { icon: createCustomIcon(color, markerSize) })
@@ -939,7 +889,7 @@
                             lat: siteInfo.lat,
                             lon: siteInfo.lon,
                             rainfallAmount,
-                            hasRainfallData
+                            hasRainfallData: siteHasRainfallData
                         });
 
                         bounds.extend([siteInfo.lat, siteInfo.lon]);
@@ -1068,6 +1018,7 @@
             const [warning, setWarning] = useState('');
             const [viewMode, setViewMode] = useState('daily');
             const [proxyOnline, setProxyOnline] = useState(false);
+            const [contourStatus, setContourStatus] = useState('idle');
             const [showContours, setShowContours] = useState(false); // Disabled by default - enable after data loads
             const [ariSortConfigs, setAriSortConfigs] = useState({}); // Sort config per site { siteName: { key, direction } }
 
@@ -1145,12 +1096,11 @@
                     const timeStr = dataElements[i].getElementsByTagName('T')[0]?.textContent;
                     const valStr = dataElements[i].getElementsByTagName('I1')[0]?.textContent;
 
-                    if (timeStr && valStr) {
-                        const val = parseFloat(valStr);
-                        points.push({
-                            timestamp: timeStr,
-                            value: isNaN(val) ? 0 : val
-                        });
+                    if (timeStr && valStr && valStr.trim() !== '') {
+                        const val = Number(valStr);
+                        if (Number.isFinite(val) && Number.isFinite(Date.parse(timeStr))) {
+                            points.push({ timestamp: timeStr, value: val });
+                        }
                     }
                 }
                 return points;
@@ -1162,6 +1112,9 @@
                     return;
                 }
 
+                // Cancel older requests before clearing the map for a new attempt.
+                if (abortControllerRef.current) abortControllerRef.current.abort();
+                setHighResData([]);
                 // Check proxy first
                 const isOnline = await checkProxyStatus();
                 if (!isOnline) {
@@ -1169,9 +1122,6 @@
                     return;
                 }
 
-                if (abortControllerRef.current) {
-                    abortControllerRef.current.abort();
-                }
                 const controller = new AbortController();
                 abortControllerRef.current = controller;
 
@@ -1301,7 +1251,7 @@
                     setLastDataFetchTime(new Date());
 
                     if (processedDaily.length === 0 && failedSites.length === 0) {
-                        setError('No rainfall recorded for these sites in this range.');
+                        setError('No rainfall observations returned for these sites in this range.');
                     }
 
                 } catch (err) {
@@ -1426,23 +1376,9 @@
                 };
             }, [dailyData, selectedSites, hourlyData]);
 
-            // Calculate 48hr rainfall accumulation per site for map marker sizing and labels
-            const rainfall12hr = useMemo(() => {
-                if (highResData.length === 0) return {};
-
-                const now = highResData.length > 0 ? Math.max(...highResData.map(d => d.sortTime)) : Date.now();
-                const fortyEightHoursAgo = now - (48 * 60 * 60 * 1000);
-
-                const accumulation = {};
-                selectedSites.forEach(site => {
-                    const siteTotal = highResData
-                        .filter(pt => pt.sortTime >= fortyEightHoursAgo && pt[site] !== undefined)
-                        .reduce((sum, pt) => sum + (pt[site] || 0), 0);
-                    accumulation[site] = siteTotal;
-                });
-
-                return accumulation;
-            }, [highResData, selectedSites]);
+            // Latest 48-hour window ending at the newest returned observation.
+            const rainfall12hr = useMemo(() => accumulateRainfall(highResData, selectedSites), [highResData, selectedSites]);
+            const coverage = useMemo(() => contourCoverage(rainfall12hr, ALL_SITES), [rainfall12hr]);
 
             // ARI Analysis for ALL sites that have ARI tables - returns object keyed by site name
             const ariAnalysisBySite = useMemo(() => {
@@ -1615,7 +1551,7 @@
                                 </h3>
                             </div>
                             <div style={{ height: showContours ? '800px' : '400px', transition: 'height 0.3s ease' }}>
-                                <MapComponent selectedSites={selectedSites} allSites={ALL_SITES} colorMap={selectedSites.reduce((acc, site, i) => ({ ...acc, [site]: COLORS[i % COLORS.length] }), {})} rainfallData={rainfall12hr} showContours={showContours} />
+                                <MapComponent selectedSites={selectedSites} allSites={ALL_SITES} colorMap={selectedSites.reduce((acc, site, i) => ({ ...acc, [site]: COLORS[i % COLORS.length] }), {})} rainfallData={rainfall12hr} showContours={showContours} onContourStatus={setContourStatus} />
                             </div>
                             {/* Map Controls & Legend */}
                             <div className="mt-3 pt-3 border-t border-slate-100 px-2">
@@ -1630,14 +1566,23 @@
                                         />
                                         <span className="text-sm font-medium text-slate-700">Show Rainfall Contours (Interpolated)</span>
                                     </label>
-                                    {showContours && rainfall12hr && Object.keys(rainfall12hr).length >= 3 && (
+                                    {showContours && contourStatus === 'shown' && (
                                         <span className="text-xs text-amber-600 bg-amber-50 px-2 py-1 rounded">⚠ Contours are estimated</span>
                                     )}
                                 </div>
+                                {showContours && (
+                                    <p className="text-xs text-amber-700 mb-3" role="status">
+                                        {!coverage.hull
+                                            ? `Insufficient coverage: ${coverage.points.features.length} gauges with observations and coordinates. At least three non-collinear gauges are required for contours.`
+                                            : contourStatus === 'unavailable'
+                                            ? 'Contours could not be generated for these observations. Try another selection or time range.'
+                                            : `Contours use ${coverage.points.features.length} gauges with observations and are limited to the area between them. Totals may be incomplete if readings are missing within the 48-hour window.`}
+                                    </p>
+                                )}
                                 {/* Contour Legend */}
-                                {showContours && rainfall12hr && Object.keys(rainfall12hr).length >= 3 && (() => {
+                                {showContours && contourStatus === 'shown' && (() => {
                                     // Calculate dynamic range from actual data
-                                    const values = Object.values(rainfall12hr).filter(v => typeof v === 'number');
+                                    const values = coverage.points.features.map(f => f.properties.rainfall);
                                     if (values.length < 2) return null;
                                     const minVal = Math.floor(Math.min(...values));
                                     const maxVal = Math.ceil(Math.max(...values));
